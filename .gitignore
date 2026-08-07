@@ -16,3 +16,6 @@ tests/tmp/
 # Model files (keep on remote machine)
 models/
 *.safetensors
+
+# Reasonix internal state
+.reasonix/
