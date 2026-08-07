@@ -1,0 +1,41 @@
+"""Shared utilities: repo paths, config/task loading, sys.path bootstrap."""
+import json
+import sys
+from pathlib import Path
+
+import yaml
+
+# 仓库根目录（src/ 的上一级）
+REPO = Path(__file__).resolve().parent.parent
+
+# 确保 src/ 在 sys.path 中，支持从任意目录运行 `python3 src/xxx.py`
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+
+def load_config(path: Path) -> dict:
+    """Load a YAML config file."""
+    with open(path, encoding="utf-8") as f:
+        return yaml.safe_load(f)
+
+
+def load_pipeline_config(cfg_path: Path) -> dict:
+    """Load pipeline section from the default experiment config."""
+    cfg = load_config(cfg_path)
+    return cfg["pipeline"]
+
+
+def load_tasks(path: Path) -> list[dict]:
+    """Load tasks from a JSONL file (one JSON object per line)."""
+    tasks = []
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                tasks.append(json.loads(line))
+    return tasks
+
+
+def tasks_file_from(pipe: dict, repo: Path = REPO) -> Path:
+    """Resolve the tasks file path relative to the repo root."""
+    return repo / pipe.get("tasks_file", "data/general_c/tasks.jsonl")

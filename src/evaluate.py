@@ -14,22 +14,16 @@ import csv
 import json
 import sys
 from collections import Counter, defaultdict
-from pathlib import Path
 
-import yaml
-
-REPO = Path(__file__).resolve().parent.parent
+from utils import REPO, load_pipeline_config, load_tasks, tasks_file_from
 
 ERROR_ORDER = ["compile_error", "runtime_error", "timeout", "wrong_answer", "pass"]
 
 
 def main() -> int:
     cfg_path = REPO / "configs" / "qwen25coder7b.yaml"
-    with open(cfg_path, encoding="utf-8") as f:
-        cfg = yaml.safe_load(f)
-    pipe = cfg["pipeline"]
-    tasks_file = REPO / pipe.get("tasks_file", "data/general_c/tasks.jsonl")
-    tasks = [json.loads(l) for l in open(tasks_file, encoding="utf-8") if l.strip()]
+    pipe = load_pipeline_config(cfg_path)
+    tasks = load_tasks(tasks_file_from(pipe))
     task_map = {t["id"]: t for t in tasks}
 
     gen_dir = REPO / pipe["generated_dir"]

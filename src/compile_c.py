@@ -13,11 +13,8 @@ import re
 import shutil
 import subprocess
 import sys
-from pathlib import Path
 
-import yaml
-
-REPO = Path(__file__).resolve().parent.parent
+from utils import REPO, load_pipeline_config, load_tasks, tasks_file_from
 
 MAIN_RE = re.compile(r"\n(?:int|void)\s+main\s*\([^)]*\)\s*\{", re.DOTALL)
 
@@ -54,29 +51,17 @@ def build_harness(task: dict, code: str) -> str:
     return "\n".join(lines)
 
 
-def load_tasks(path: Path) -> list[dict]:
-    tasks = []
-    with open(path, encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if line:
-                tasks.append(json.loads(line))
-    return tasks
-
-
 def main() -> int:
     cfg_path = REPO / "configs" / "qwen25coder7b.yaml"
-    with open(cfg_path, encoding="utf-8") as f:
-        cfg = yaml.safe_load(f)
-    pipe = cfg["pipeline"]
-    tasks_file = REPO / pipe.get("tasks_file", "data/general_c/tasks.jsonl")
-    tasks = load_tasks(tasks_file)
+    pipe = load_pipeline_config(cfg_path)
+    tasks = load_tasks(tasks_file_from(pipe))
 
     cc = shutil.which("gcc") or shutil.which("cc")
     if not cc:
         print("[compile] ERROR: no C compiler found", file=sys.stderr)
         return 1
     flags = pipe.get("compile_flags", ["-std=c11", "-O0"])
+    timeout_s = pipe.get("compile_timeout_seconds", 120)
     gen_dir = REPO / pipe["generated_dir"]
 
     n_ok = n_fail = 0
@@ -95,7 +80,7 @@ def main() -> int:
 
         proc = subprocess.run(
             [cc, *flags, str(harness_path), "-o", str(bin_path)],
-            capture_output=True, text=True, timeout=120)
+            capture_output=True, text=True, timeout=timeout_s)
         result = {
             "task_id": task["id"],
             "compile_success": proc.returncode == 0,

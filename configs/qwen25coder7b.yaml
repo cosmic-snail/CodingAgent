@@ -24,4 +24,5 @@ pipeline:
   results_dir: "results"
   logs_dir: "logs"
   compile_flags: ["-std=c11", "-O0", "-Wall", "-Wno-unused-variable"]
+  compile_timeout_seconds: 120
   test_timeout_seconds: 5

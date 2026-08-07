@@ -9,32 +9,14 @@ Plus a summary:   generated/generation_summary.jsonl
 """
 import argparse
 import json
-import os
 import sys
 import time
 from pathlib import Path
 
 import requests
-import yaml
 
+from utils import REPO, load_config, load_tasks, tasks_file_from
 from extract_code import extract_c_code
-
-REPO = Path(__file__).resolve().parent.parent
-
-
-def load_config(path: Path) -> dict:
-    with open(path, encoding="utf-8") as f:
-        return yaml.safe_load(f)
-
-
-def load_tasks(path: Path) -> list[dict]:
-    tasks = []
-    with open(path, encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if line:
-                tasks.append(json.loads(line))
-    return tasks
 
 
 def build_messages(system_prompt: str, task: dict) -> list[dict]:
@@ -75,7 +57,6 @@ def generate_one(cfg: dict, task: dict, system_prompt: str) -> dict:
         "output_text": content,
         "code": extract_c_code(content),
         "usage": data.get("usage", {}),
-        "latency_s": None,  # filled by caller if measured
     }
 
 
@@ -89,11 +70,10 @@ def main() -> int:
 
     cfg = load_config(Path(args.config))
     pipe = cfg["pipeline"]
-    tasks_file = REPO / pipe.get("tasks_file", "data/general_c/tasks.jsonl")
-    tasks = load_tasks(tasks_file)
+    tasks = load_tasks(tasks_file_from(pipe))
     if args.task:
         tasks = [t for t in tasks if t["id"] in args.task]
-    if args.limit:
+    if args.limit is not None:
         tasks = tasks[: args.limit]
 
     with open(REPO / pipe["prompt_dir"] / "code_task_system.txt", encoding="utf-8") as f:
@@ -105,7 +85,7 @@ def main() -> int:
     summary_f = open(summary_path, "a", encoding="utf-8")
 
     print(f"[generate] {len(tasks)} task(s) -> {gen_dir}")
-    for i, task in enumerate(tasks, 1):
+    for task in tasks:
         out_dir = gen_dir / task["id"]
         out_dir.mkdir(parents=True, exist_ok=True)
         code_path = out_dir / "output.txt"

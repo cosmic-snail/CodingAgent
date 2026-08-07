@@ -13,19 +13,7 @@ import sys
 import time
 from pathlib import Path
 
-import yaml
-
-REPO = Path(__file__).resolve().parent.parent
-
-
-def load_tasks(path: Path) -> list[dict]:
-    tasks = []
-    with open(path, encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if line:
-                tasks.append(json.loads(line))
-    return tasks
+from utils import REPO, load_pipeline_config, load_tasks, tasks_file_from
 
 
 def run_task(task: dict, bin_path: Path, timeout_s: float) -> dict:
@@ -72,11 +60,8 @@ def run_task(task: dict, bin_path: Path, timeout_s: float) -> dict:
 
 def main() -> int:
     cfg_path = REPO / "configs" / "qwen25coder7b.yaml"
-    with open(cfg_path, encoding="utf-8") as f:
-        cfg = yaml.safe_load(f)
-    pipe = cfg["pipeline"]
-    tasks_file = REPO / pipe.get("tasks_file", "data/general_c/tasks.jsonl")
-    tasks = load_tasks(tasks_file)
+    pipe = load_pipeline_config(cfg_path)
+    tasks = load_tasks(tasks_file_from(pipe))
     gen_dir = REPO / pipe["generated_dir"]
     results_dir = REPO / pipe["results_dir"]
     results_dir.mkdir(parents=True, exist_ok=True)
