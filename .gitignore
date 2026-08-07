@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Experiment artifacts
+generated/
+results/
+logs/
+tests/tmp/
+
+# OS
+.DS_Store
+
+# Model files (keep on remote machine)
+models/
+*.safetensors

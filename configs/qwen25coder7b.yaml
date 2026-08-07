@@ -1,0 +1,27 @@
+# Qwen2.5-Coder-7B-Instruct 推理配置
+# 部署：远程机 REMOTE_VLLM_HOST (RTX 2080 Ti, vLLM + bitsandbytes 4bit)
+# 服务：vLLM OpenAI 兼容 API, greedy 采样保证可复现
+
+model:
+  name: "qwen2.5-coder-7b-instruct"        # served-model-name
+  quant: "bitsandbytes-4bit"
+
+api:
+  base_url: "http://REMOTE_VLLM_HOST:8000/v1"
+  api_key: "EMPTY"                          # vLLM 本地服务无需密钥
+  timeout_seconds: 300
+
+sampling:
+  temperature: 0.0                          # deterministic (greedy)
+  top_p: 1.0
+  max_tokens: 1024
+  n: 1
+
+pipeline:
+  tasks_file: "data/general_c/tasks.jsonl"
+  prompt_dir: "prompts"
+  generated_dir: "generated"
+  results_dir: "results"
+  logs_dir: "logs"
+  compile_flags: ["-std=c11", "-O0", "-Wall", "-Wno-unused-variable"]
+  test_timeout_seconds: 5
