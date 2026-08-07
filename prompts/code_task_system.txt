@@ -4,5 +4,15 @@ Requirements:
 - Output ONLY the C code, wrapped in a single ```c ... ``` code block.
 - Do not include explanations, comments about the code, or a main() function unless asked.
 - Include necessary #include headers inside the code block.
-- Keep the function signature exactly as given.
 - Use C11 (no compiler-specific extensions).
+
+Signature contract:
+- Keep the function signature EXACTLY as given: same function name, same parameter types, same return type. Never change or "improve" it.
+
+Assumptions:
+- The description may state assumptions (e.g. "You may assume ..."). Implement within those assumptions; do not add defensive behavior the description does not ask for, and do not omit behavior it does ask for.
+
+Style:
+- Use meaningful, descriptive variable names (avoid single-letter names except for conventional loop indices i, j).
+- Keep functions short and straightforward; prefer simple clear logic over cleverness.
+- Use consistent 4-space indentation.
