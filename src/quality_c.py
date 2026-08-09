@@ -124,7 +124,6 @@ def run_sanitized_binary(
         completed = subprocess.run(
             [str(binary)],
             capture_output=True,
-            text=True,
             timeout=timeout_s,
             env=_runtime_environment(runtime_env),
         )
@@ -185,9 +184,22 @@ def assess_task(
         compiler, harness, task_dir / "strict_bin", strict_flags
     )
 
-    sanitizer_compile = None
-    sanitizer_run = None
-    if sanitizer_supported:
+    if not sanitizer_supported:
+        sanitizer_compile = {
+            "compile_success": False,
+            "returncode": None,
+            "warning_free": False,
+            "diagnostics": "",
+            "verdict": "sanitizer_unsupported",
+        }
+        sanitizer_run = {
+            "verdict": "sanitizer_unsupported",
+            "sanitizer_pass": False,
+            "returncode": None,
+            "stdout": "",
+            "stderr": "",
+        }
+    else:
         sanitizer_compile = compile_source(
             compiler, harness, task_dir / "sanitizer_bin", sanitizer_flags
         )
@@ -195,14 +207,20 @@ def assess_task(
             sanitizer_run = run_sanitized_binary(
                 task_dir / "sanitizer_bin", timeout_s, runtime_env
             )
+        else:
+            sanitizer_run = {
+                "verdict": "sanitizer_compile_error",
+                "sanitizer_pass": False,
+                "returncode": sanitizer_compile["returncode"],
+                "stdout": "",
+                "stderr": sanitizer_compile["diagnostics"],
+            }
 
-    sanitizer_pass = bool(
-        sanitizer_run is not None and sanitizer_run["sanitizer_pass"]
-    )
     return {
         "task_id": task["id"],
+        "verdict": sanitizer_run["verdict"],
         "warning_free": bool(strict["warning_free"]),
-        "sanitizer_pass": sanitizer_pass,
+        "sanitizer_pass": bool(sanitizer_run["sanitizer_pass"]),
         "strict": strict,
         "sanitizer": {
             "supported": bool(sanitizer_supported),
@@ -284,6 +302,7 @@ def _run_cli(config_path: Path, run_id: str) -> int:
             "task_id": task_id,
             "warning_free": result["warning_free"],
             "sanitizer_pass": result["sanitizer_pass"],
+            "verdict": result["verdict"],
         })
         print(
             f"[assessed] {task_id} warning_free={result['warning_free']} "

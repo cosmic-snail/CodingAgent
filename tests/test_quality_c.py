@@ -147,15 +147,43 @@ class SanitizerRunTests(unittest.TestCase):
         self.assertFalse(result["sanitizer_pass"])
         self.assertLessEqual(len(result["stdout"]), 4000)
 
+    def test_invalid_utf8_output_is_replaced_without_aborting(self):
+        source = """#include <stdio.h>
+int main(void) {
+    unsigned char invalid = 0xff;
+    fwrite(&invalid, 1, 1, stdout);
+    fwrite(&invalid, 1, 1, stderr);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "invalid_utf8_bin"
+            compiled = compile_source(
+                compiler(), source, binary, ["-std=c11", "-O0"]
+            )
+            self.assertTrue(compiled["compile_success"])
+
+            result = run_sanitized_binary(binary, 2, {})
+
+        self.assertEqual(result["verdict"], "pass")
+        self.assertTrue(result["sanitizer_pass"])
+        self.assertIn("\ufffd", result["stdout"])
+        self.assertIn("\ufffd", result["stderr"])
+        self.assertLessEqual(len(result["stdout"]), 4000)
+        self.assertLessEqual(len(result["stderr"]), 4000)
+
 
 class AssessTaskTests(unittest.TestCase):
-    def test_assessment_is_nested_exclusive_and_does_not_change_generated_code(self):
-        cc = compiler()
-        task = {
+    def sample_task(self) -> dict:
+        return {
             "id": "sample",
             "result_format": "%d",
             "tests": [{"call": "answer()", "expected": "42"}],
         }
+
+    def test_assessment_is_nested_exclusive_and_does_not_change_generated_code(self):
+        cc = compiler()
+        task = self.sample_task()
         code = "int answer(void) { return 42; }\n"
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -186,6 +214,60 @@ class AssessTaskTests(unittest.TestCase):
                     task, code, output, cc, STRICT_FLAGS, SANITIZER_FLAGS,
                     False, 2, RUNTIME_ENV,
                 )
+
+    def test_unsupported_sanitizer_has_full_compile_and_run_results(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result = assess_task(
+                self.sample_task(),
+                "int answer(void) { return 42; }\n",
+                Path(directory) / "sample",
+                compiler(),
+                STRICT_FLAGS,
+                SANITIZER_FLAGS,
+                False,
+                2,
+                RUNTIME_ENV,
+            )
+
+        expected_run = {
+            "verdict": "sanitizer_unsupported",
+            "sanitizer_pass": False,
+            "returncode": None,
+            "stdout": "",
+            "stderr": "",
+        }
+        self.assertEqual(result["verdict"], "sanitizer_unsupported")
+        self.assertEqual(result["sanitizer"]["run"], expected_run)
+        self.assertEqual(
+            result["sanitizer"]["compile"]["verdict"],
+            "sanitizer_unsupported",
+        )
+
+    def test_sanitizer_compile_failure_has_full_run_result(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result = assess_task(
+                self.sample_task(),
+                "int answer(void) { return 42; }\n",
+                Path(directory) / "sample",
+                compiler(),
+                STRICT_FLAGS,
+                ["-this-is-not-a-real-compiler-flag"],
+                True,
+                2,
+                RUNTIME_ENV,
+            )
+
+        sanitizer_compile = result["sanitizer"]["compile"]
+        sanitizer_run = result["sanitizer"]["run"]
+        self.assertFalse(sanitizer_compile["compile_success"])
+        self.assertEqual(result["verdict"], "sanitizer_compile_error")
+        self.assertEqual(sanitizer_run, {
+            "verdict": "sanitizer_compile_error",
+            "sanitizer_pass": False,
+            "returncode": sanitizer_compile["returncode"],
+            "stdout": "",
+            "stderr": sanitizer_compile["diagnostics"],
+        })
 
 
 class CliTests(unittest.TestCase):
@@ -279,6 +361,45 @@ quality:
             self.assertNotEqual(exit_code, 0)
             collect.assert_not_called()
             self.assertEqual(marker.read_text(encoding="utf-8"), "unchanged")
+
+    def test_cli_assessed_and_missing_rows_use_identical_summary_keys(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config_path = self.write_fixture(root)
+            original_task = json.loads(
+                (root / "tasks.jsonl").read_text(encoding="utf-8")
+            )
+            assessed_task = {**original_task, "id": "assessed"}
+            (root / "tasks.jsonl").write_text(
+                json.dumps(assessed_task) + "\n" + json.dumps(original_task) + "\n",
+                encoding="utf-8",
+            )
+            code_path = root / "generated" / "assessed" / "code.c"
+            code_path.parent.mkdir(parents=True)
+            code_path.write_text("int answer(void) { return 42; }\n", encoding="utf-8")
+            with (
+                patch("quality_c.REPO", root),
+                patch("quality_c.probe_sanitizer_support", return_value=False),
+                patch(
+                    "quality_c.collect_run_metadata", return_value={"run_id": "run-2"}
+                ),
+            ):
+                exit_code = main([
+                    "--config", str(config_path), "--run-id", "run-2"
+                ])
+
+            summary = json.loads(
+                (root / "results" / "runs" / "run-2" / "quality_summary.json")
+                .read_text(encoding="utf-8")
+            )
+            expected_keys = {
+                "task_id", "warning_free", "sanitizer_pass", "verdict"
+            }
+            self.assertEqual(exit_code, 0)
+            self.assertEqual(len(summary["tasks"]), 2)
+            self.assertTrue(all(set(row) == expected_keys for row in summary["tasks"]))
+            self.assertEqual(summary["tasks"][0]["verdict"], "sanitizer_unsupported")
+            self.assertEqual(summary["tasks"][1]["verdict"], "no_generation")
 
 
 if __name__ == "__main__":
