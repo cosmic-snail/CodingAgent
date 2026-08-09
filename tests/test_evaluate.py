@@ -106,7 +106,7 @@ def _run_main(root, argv):
     with patch.object(evaluate, "REPO", evaluated_root), patch.object(
         evaluate,
         "_git_commit_from_pinned_repo",
-        return_value="0123456789abcdef0123456789abcdef01234567",
+        return_value=("0123456789abcdef0123456789abcdef01234567", []),
     ):
         with redirect_stdout(stdout), redirect_stderr(stderr):
             return_code = evaluate.main(argv)
@@ -174,7 +174,12 @@ class QualityModeTests(unittest.TestCase):
                 REPO_ROOT.resolve(), cleanup
             )
             evaluate._validate_pinned_ancestry(ancestry)
-            actual = evaluate._git_commit_from_pinned_repo(repo_fd)
+            actual, _ = evaluate._git_commit_from_pinned_repo(
+                repo_fd,
+                REPO_ROOT.resolve().parts[1:],
+                ancestry[0][0],
+                cleanup,
+            )
 
         expected = subprocess.run(
             ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"],
@@ -183,6 +188,71 @@ class QualityModeTests(unittest.TestCase):
             text=True,
         ).stdout.strip()
         self.assertEqual(actual, expected)
+
+    def test_external_git_dir_environment_cannot_override_pinned_repository(self):
+        with tempfile.TemporaryDirectory() as temporary, ExitStack() as cleanup:
+            repo_fd, ancestry = evaluate._pin_absolute_directory(
+                REPO_ROOT.resolve(), cleanup
+            )
+            with patch.dict(os.environ, {"GIT_DIR": str(Path(temporary) / "evil") }):
+                actual, _ = evaluate._git_commit_from_pinned_repo(
+                    repo_fd,
+                    REPO_ROOT.resolve().parts[1:],
+                    ancestry[0][0],
+                    cleanup,
+                )
+
+        expected = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        self.assertEqual(actual, expected)
+
+    def test_worktree_gitdir_swap_uses_pinned_git_tree_or_fails_closed(self):
+        original_commit = "1" * 40
+        replacement_commit = "2" * 40
+        with tempfile.TemporaryDirectory() as temporary, ExitStack() as cleanup:
+            top = Path(temporary).resolve()
+            repo = top / "repo"
+            gitdir = top / "gitdir"
+            moved_gitdir = top / "moved-gitdir"
+            common = top / "common"
+            repo.mkdir()
+            gitdir.mkdir()
+            (common / "refs" / "heads").mkdir(parents=True)
+            (repo / ".git").write_text(f"gitdir: {gitdir}\n", encoding="utf-8")
+            (gitdir / "commondir").write_text("../common\n", encoding="utf-8")
+            (gitdir / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+            (common / "refs" / "heads" / "main").write_text(
+                original_commit + "\n", encoding="utf-8"
+            )
+            repo_fd, ancestry = evaluate._pin_absolute_directory(repo, cleanup)
+            original_validate = evaluate._validate_pinned_ancestry
+            swapped = False
+
+            def swap_after_git_pin(entries):
+                nonlocal swapped
+                original_validate(entries)
+                if not swapped and any(name == "gitdir" for _, name, _ in entries):
+                    gitdir.rename(moved_gitdir)
+                    gitdir.mkdir()
+                    (gitdir / "HEAD").write_text(replacement_commit + "\n", encoding="utf-8")
+                    swapped = True
+
+            with patch.object(
+                evaluate, "_validate_pinned_ancestry", swap_after_git_pin
+            ):
+                try:
+                    actual, _ = evaluate._git_commit_from_pinned_repo(
+                        repo_fd, repo.parts[1:], ancestry[0][0], cleanup
+                    )
+                except RuntimeError:
+                    actual = None
+
+            self.assertTrue(swapped)
+            self.assertIn(actual, (None, original_commit))
 
     def test_moving_repository_parent_after_initial_validation_fails_closed(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -18,7 +18,6 @@ import json
 import os
 import re
 import stat
-import subprocess
 import sys
 import uuid
 from collections import Counter, defaultdict
@@ -33,6 +32,7 @@ from utils import REPO, load_pipeline_config, load_tasks, tasks_file_from
 ERROR_ORDER = ["compile_error", "runtime_error", "timeout", "wrong_answer", "unexpected_output", "pass"]
 SAFE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*\Z")
 SAFE_PATH_COMPONENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
+SAFE_GIT_PATH_COMPONENT_RE = re.compile(r"[A-Za-z0-9._-]+\Z")
 
 
 def load_quality_results(path: Path) -> dict:
@@ -168,20 +168,124 @@ def _read_regular_file_at(
             os.close(descriptor)
 
 
-def _git_commit_from_pinned_repo(repo_fd: int) -> str:
-    completed = subprocess.run(
-        ["git", "rev-parse", "HEAD"],
-        check=True,
-        capture_output=True,
-        text=True,
-        timeout=10,
-        pass_fds=(repo_fd,),
-        preexec_fn=lambda: os.fchdir(repo_fd),
-    )
-    commit = completed.stdout.strip()
+def _normalized_git_components(
+    value: str, base_components: tuple[str, ...], label: str
+) -> tuple[str, ...]:
+    if not value or "\\" in value:
+        raise ValueError(f"{label} contains an unsafe path")
+    components = [] if value.startswith("/") else list(base_components)
+    for component in value.split("/"):
+        if component in ("", "."):
+            continue
+        if component == "..":
+            if not components:
+                raise ValueError(f"{label} escapes filesystem root")
+            components.pop()
+        elif not SAFE_GIT_PATH_COMPONENT_RE.fullmatch(component):
+            raise ValueError(f"{label} contains unsafe component: {component!r}")
+        else:
+            components.append(component)
+    if not components:
+        raise ValueError(f"{label} must name a directory")
+    return tuple(components)
+
+
+def _pin_components_from_root(
+    root_fd: int,
+    components: tuple[str, ...],
+    cleanup: ExitStack,
+    label: str,
+) -> tuple[int, list[tuple[int, str, int]]]:
+    parent_fd = root_fd
+    ancestry = []
+    for component in components:
+        child_fd = _open_child_directory(parent_fd, component, label)
+        cleanup.callback(os.close, child_fd)
+        ancestry.append((parent_fd, component, child_fd))
+        parent_fd = child_fd
+    return parent_fd, ancestry
+
+
+def _git_commit_from_pinned_repo(
+    repo_fd: int,
+    repo_components: tuple[str, ...],
+    filesystem_root_fd: int,
+    cleanup: ExitStack,
+) -> tuple[str, list[tuple[int, str, int]]]:
+    git_entry = os.stat(".git", dir_fd=repo_fd, follow_symlinks=False)
+    if stat.S_ISDIR(git_entry.st_mode):
+        gitdir_fd = _open_child_directory(repo_fd, ".git", "git directory")
+        cleanup.callback(os.close, gitdir_fd)
+        gitdir_components = (*repo_components, ".git")
+        git_ancestry = [(repo_fd, ".git", gitdir_fd)]
+    elif stat.S_ISREG(git_entry.st_mode):
+        marker = _read_regular_file_at(repo_fd, (".git",), "worktree gitdir marker")
+        try:
+            marker_text = marker.decode("utf-8").strip()
+        except UnicodeDecodeError as exc:
+            raise ValueError("worktree .git marker must be UTF-8") from exc
+        if not marker_text.startswith("gitdir: "):
+            raise ValueError("worktree .git marker must contain a gitdir path")
+        gitdir_components = _normalized_git_components(
+            marker_text[len("gitdir: "):], repo_components, "worktree gitdir"
+        )
+        gitdir_fd, git_ancestry = _pin_components_from_root(
+            filesystem_root_fd, gitdir_components, cleanup, "worktree gitdir"
+        )
+    else:
+        raise ValueError("repository .git must be a regular file or directory")
+
+    try:
+        commondir_bytes = _read_regular_file_at(
+            gitdir_fd, ("commondir",), "git common-dir marker"
+        )
+    except FileNotFoundError:
+        common_fd = gitdir_fd
+        common_ancestry = []
+    else:
+        try:
+            commondir_text = commondir_bytes.decode("utf-8").strip()
+        except UnicodeDecodeError as exc:
+            raise ValueError("git common-dir marker must be UTF-8") from exc
+        common_components = _normalized_git_components(
+            commondir_text, gitdir_components, "git common-dir"
+        )
+        common_fd, common_ancestry = _pin_components_from_root(
+            filesystem_root_fd, common_components, cleanup, "git common-dir"
+        )
+
+    git_ancestry = [*git_ancestry, *common_ancestry]
+    _validate_pinned_ancestry(git_ancestry)
+    head = _read_regular_file_at(gitdir_fd, ("HEAD",), "git HEAD").decode(
+        "ascii"
+    ).strip()
+    if re.fullmatch(r"[0-9a-f]{40}", head):
+        commit = head
+    elif head.startswith("ref: "):
+        reference = head[len("ref: "):]
+        reference_components = _safe_relative_components(reference, "git HEAD ref")
+        try:
+            commit = _read_regular_file_at(
+                common_fd, reference_components, "git HEAD ref"
+            ).decode("ascii").strip()
+        except FileNotFoundError:
+            packed = _read_regular_file_at(
+                common_fd, ("packed-refs",), "git packed refs"
+            ).decode("ascii")
+            matches = [
+                line.split(" ", 1)[0]
+                for line in packed.splitlines()
+                if not line.startswith(("#", "^")) and line.endswith(f" {reference}")
+            ]
+            if len(matches) != 1:
+                raise ValueError(f"git HEAD ref is missing or duplicated: {reference}")
+            commit = matches[0]
+    else:
+        raise ValueError(f"git HEAD has unsupported content: {head!r}")
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
-        raise RuntimeError(f"git returned malformed commit for pinned repository: {commit!r}")
-    return commit
+        raise ValueError(f"git HEAD resolves to malformed commit: {commit!r}")
+    _validate_pinned_ancestry(git_ancestry)
+    return commit, git_ancestry
 
 
 def _open_child_directory(
@@ -944,12 +1048,16 @@ def _run_quality_with_repo(
     summary = summarize_rows(
         rows, quality_by_task, sanitizer_available=sanitizer_available
     )
+    aggregate_git_commit, git_ancestry = _git_commit_from_pinned_repo(
+        repo_fd, tuple(REPO.parts[1:]), repo_ancestry[0][0], cleanup
+    )
+    ancestry.extend(git_ancestry)
     provenance = {
         "source_quality_run": {
             "run_id": run_id,
             "path": str(Path(*results_components) / "runs" / run_id),
         },
-        "aggregate_git_commit": _git_commit_from_pinned_repo(repo_fd),
+        "aggregate_git_commit": aggregate_git_commit,
         "config": {"path": config_display, "sha256": config_hash},
         "tasks": {"path": tasks_display, "sha256": tasks_hash},
         "baseline_inputs": baseline_inputs,
