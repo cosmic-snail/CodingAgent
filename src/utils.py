@@ -2,6 +2,7 @@
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -25,11 +26,12 @@ def load_pipeline_config(cfg_path: Path) -> dict:
     return cfg["pipeline"]
 
 
-def load_tasks(path: Path, require_contract: bool = False) -> list[dict]:
+def load_tasks(path: Path, require_contract: bool = False) -> list[dict[str, Any]]:
     """Load tasks from a JSONL file (one JSON object per line)."""
     from task_schema import validate_tasks
 
     tasks = []
+    source_locations = []
     with open(path, encoding="utf-8") as f:
         for line_number, line in enumerate(f, start=1):
             line = line.strip()
@@ -40,7 +42,10 @@ def load_tasks(path: Path, require_contract: bool = False) -> list[dict]:
                     raise ValueError(
                         f"invalid JSON in {path} at line {line_number}: {exc.msg}"
                     ) from exc
-    validate_tasks(tasks, require_contract=require_contract)
+                source_locations.append(f"{path}:{line_number}")
+    validate_tasks(
+        tasks, require_contract=require_contract, source_locations=source_locations
+    )
     return tasks
 
 
