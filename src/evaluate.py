@@ -27,11 +27,41 @@ def is_functional_pass(verdict: str, passed: int, total: int) -> bool:
 
 def summarize_rows(rows: list[dict], quality_by_task: dict | None = None) -> dict:
     """Aggregate benchmark metrics from evaluated task rows."""
+    if quality_by_task is not None:
+        expected_ids = []
+        for index, row in enumerate(rows):
+            task_id = row.get("id")
+            if task_id is None or task_id == "":
+                raise ValueError(f"quality metrics require a row id; missing id at row {index}")
+            if task_id in expected_ids:
+                raise ValueError(f"quality metrics found duplicate row id: {task_id}")
+            expected_ids.append(task_id)
+
+        expected_id_set = set(expected_ids)
+        quality_id_set = set(quality_by_task)
+        missing_ids = expected_id_set - quality_id_set
+        unknown_ids = quality_id_set - expected_id_set
+        if missing_ids or unknown_ids:
+            details = []
+            if missing_ids:
+                details.append(f"missing IDs: {', '.join(map(str, sorted(missing_ids)))}")
+            if unknown_ids:
+                details.append(f"unknown IDs: {', '.join(map(str, sorted(unknown_ids)))}")
+            raise ValueError(f"quality coverage mismatch ({'; '.join(details)})")
+
+        for task_id in expected_ids:
+            quality = quality_by_task[task_id]
+            for flag in ("warning_free", "sanitizer_pass"):
+                if flag not in quality:
+                    raise ValueError(f"quality data for {task_id} is missing {flag}")
+                if type(quality[flag]) is not bool:
+                    raise ValueError(f"quality data for {task_id}: {flag} must be bool")
+
     total_tasks = len(rows)
     compiled_tasks = sum(int(row["compile"]) for row in rows)
     functional_tasks = sum(int(row["functional"]) for row in rows)
-    passed_tests = sum(int(row["passed"]) for row in rows)
-    total_tests = sum(int(row["total"]) for row in rows)
+    passed_tests = sum(int(row.get("passed", 0)) for row in rows)
+    total_tests = sum(int(row.get("total", 0)) for row in rows)
 
     by_category = defaultdict(lambda: {"n": 0, "compile": 0, "functional": 0})
     for row in rows:
@@ -57,15 +87,14 @@ def summarize_rows(rows: list[dict], quality_by_task: dict | None = None) -> dic
         },
     }
     if quality_by_task is not None:
-        quality_tasks = len(quality_by_task)
-        quality_rows = quality_by_task.values()
+        quality_tasks = len(expected_ids)
         summary.update({
             "quality_tasks": quality_tasks,
             "WarningFree@1": round(
-                sum(bool(row.get("warning_free")) for row in quality_rows) / quality_tasks, 4
+                sum(quality_by_task[task_id]["warning_free"] for task_id in expected_ids) / quality_tasks, 4
             ) if quality_tasks else 0,
             "SanitizerPass@1": round(
-                sum(bool(row.get("sanitizer_pass")) for row in quality_rows) / quality_tasks, 4
+                sum(quality_by_task[task_id]["sanitizer_pass"] for task_id in expected_ids) / quality_tasks, 4
             ) if quality_tasks else 0,
         })
     return summary
@@ -75,7 +104,6 @@ def main() -> int:
     cfg_path = REPO / "configs" / "qwen25coder7b.yaml"
     pipe = load_pipeline_config(cfg_path)
     tasks = load_tasks(tasks_file_from(pipe))
-    task_map = {t["id"]: t for t in tasks}
 
     gen_dir = REPO / pipe["generated_dir"]
     results_dir = REPO / pipe["results_dir"]
