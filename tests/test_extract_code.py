@@ -11,8 +11,8 @@ from src.extract_code import extract_c_code
 
 
 class ExtractCCodeTests(unittest.TestCase):
-    def test_prefers_c_block_over_earlier_python_block(self):
-        text = "```python\nreturn 0\n```\n```c\nint f(void) { return 1; }\n```"
+    def test_prefers_later_c_block_over_earlier_untagged_block(self):
+        text = "```\nint f(void) { return 0; }\n```\n```c\nint f(void) { return 1; }\n```"
 
         self.assertEqual(extract_c_code(text), "int f(void) { return 1; }")
 
