@@ -6,7 +6,7 @@ Metrics (plan §4.4):
   TestPassRate  = passed test cases / total test cases
 
 Also records error taxonomy per task:
-  compile_error / runtime_error / timeout / wrong_answer / pass
+  compile_error / runtime_error / timeout / wrong_answer / unexpected_output / pass
 
 Output: results/results.csv, results/summary.json
 """
@@ -25,6 +25,52 @@ def is_functional_pass(verdict: str, passed: int, total: int) -> bool:
     return verdict == "pass" and passed == total
 
 
+def summarize_rows(rows: list[dict], quality_by_task: dict | None = None) -> dict:
+    """Aggregate benchmark metrics from evaluated task rows."""
+    total_tasks = len(rows)
+    compiled_tasks = sum(int(row["compile"]) for row in rows)
+    functional_tasks = sum(int(row["functional"]) for row in rows)
+    passed_tests = sum(int(row["passed"]) for row in rows)
+    total_tests = sum(int(row["total"]) for row in rows)
+
+    by_category = defaultdict(lambda: {"n": 0, "compile": 0, "functional": 0})
+    for row in rows:
+        category = by_category[row["category"]]
+        category["n"] += 1
+        category["compile"] += int(row["compile"])
+        category["functional"] += int(row["functional"])
+
+    summary = {
+        "total_tasks": total_tasks,
+        "Compile@1": round(compiled_tasks / total_tasks, 4) if total_tasks else 0,
+        "Functional@1": round(functional_tasks / total_tasks, 4) if total_tasks else 0,
+        "TestPassRate": round(passed_tests / total_tests, 4) if total_tests else 0,
+        "test_cases": {"passed": passed_tests, "total": total_tests},
+        "error_distribution": dict(Counter(row["error_type"] for row in rows)),
+        "by_category": {
+            name: {
+                "n": category["n"],
+                "Compile@1": round(category["compile"] / category["n"], 4),
+                "Functional@1": round(category["functional"] / category["n"], 4),
+            }
+            for name, category in sorted(by_category.items())
+        },
+    }
+    if quality_by_task is not None:
+        quality_tasks = len(quality_by_task)
+        quality_rows = quality_by_task.values()
+        summary.update({
+            "quality_tasks": quality_tasks,
+            "WarningFree@1": round(
+                sum(bool(row.get("warning_free")) for row in quality_rows) / quality_tasks, 4
+            ) if quality_tasks else 0,
+            "SanitizerPass@1": round(
+                sum(bool(row.get("sanitizer_pass")) for row in quality_rows) / quality_tasks, 4
+            ) if quality_tasks else 0,
+        })
+    return summary
+
+
 def main() -> int:
     cfg_path = REPO / "configs" / "qwen25coder7b.yaml"
     pipe = load_pipeline_config(cfg_path)
@@ -35,8 +81,6 @@ def main() -> int:
     results_dir = REPO / pipe["results_dir"]
 
     rows = []
-    total_tests = 0
-    passed_tests = 0
     for task in tasks:
         tid = task["id"]
         compile_path = gen_dir / tid / "compile.json"
@@ -47,7 +91,7 @@ def main() -> int:
             rows.append({
                 "id": tid, "category": task.get("category", ""),
                 "compile": "0", "functional": "0", "test_pass_rate": "0.0",
-                "error_type": "no_generation", "note": "",
+                "error_type": "no_generation", "note": "", "passed": 0, "total": 0,
             })
             continue
         compile_info = json.loads(compile_path.read_text(encoding="utf-8"))
@@ -58,7 +102,7 @@ def main() -> int:
             rows.append({
                 "id": tid, "category": task.get("category", ""),
                 "compile": "0", "functional": "0", "test_pass_rate": "0.0",
-                "error_type": "compile_error", "note": note,
+                "error_type": "compile_error", "note": note, "passed": 0, "total": 0,
             })
             continue
 
@@ -66,8 +110,6 @@ def main() -> int:
         verdict = res.get("verdict", "runtime_error")
         passed = res.get("passed", 0)
         total = res.get("total", len(task["tests"]))
-        total_tests += total
-        passed_tests += passed
         error_type = verdict if verdict in ERROR_ORDER else "runtime_error"
         rows.append({
             "id": tid, "category": task.get("category", ""),
@@ -76,54 +118,32 @@ def main() -> int:
             "test_pass_rate": f"{passed / total:.2f}" if total else "0.0",
             "error_type": error_type,
             "note": (res.get("stderr", "").splitlines() or [""])[-1][:200],
+            "passed": passed,
+            "total": total,
         })
 
-    n = len(tasks)
+    summary = summarize_rows(rows)
+    n = summary["total_tasks"]
     n_compile = sum(1 for r in rows if r["compile"] == "1")
     n_func = sum(1 for r in rows if r["functional"] == "1")
-    compile_rate = n_compile / n if n else 0
-    func_rate = n_func / n if n else 0
-    test_pass_rate = passed_tests / total_tests if total_tests else 0
-
-    err_counts = Counter(r["error_type"] for r in rows)
-    by_cat = defaultdict(lambda: {"n": 0, "compile": 0, "functional": 0})
-    for r in rows:
-        c = by_cat[r["category"]]
-        c["n"] += 1
-        c["compile"] += int(r["compile"])
-        c["functional"] += int(r["functional"])
-
-    summary = {
-        "total_tasks": n,
-        "Compile@1": round(compile_rate, 4),
-        "Functional@1": round(func_rate, 4),
-        "TestPassRate": round(test_pass_rate, 4),
-        "test_cases": {"passed": passed_tests, "total": total_tests},
-        "error_distribution": dict(err_counts),
-        "by_category": {
-            cat: {
-                "n": v["n"],
-                "Compile@1": round(v["compile"] / v["n"], 4) if v["n"] else 0,
-                "Functional@1": round(v["functional"] / v["n"], 4) if v["n"] else 0,
-            } for cat, v in sorted(by_cat.items())
-        },
-    }
+    passed_tests = summary["test_cases"]["passed"]
+    total_tests = summary["test_cases"]["total"]
 
     csv_path = results_dir / "results.csv"
     with open(csv_path, "w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=["id", "category", "compile",
-                                          "functional", "test_pass_rate",
-                                          "error_type", "note"])
+        csv_fields = ["id", "category", "compile", "functional", "test_pass_rate",
+                      "error_type", "note"]
+        w = csv.DictWriter(f, fieldnames=csv_fields)
         w.writeheader()
-        w.writerows(rows)
+        w.writerows({field: row[field] for field in csv_fields} for row in rows)
 
     summary_path = results_dir / "summary.json"
     summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    print(f"Compile@1     = {compile_rate:.4f} ({n_compile}/{n})")
-    print(f"Functional@1  = {func_rate:.4f} ({n_func}/{n})")
-    print(f"TestPassRate  = {test_pass_rate:.4f} ({passed_tests}/{total_tests})")
-    print(f"errors        = {dict(err_counts)}")
+    print(f"Compile@1     = {summary['Compile@1']:.4f} ({n_compile}/{n})")
+    print(f"Functional@1  = {summary['Functional@1']:.4f} ({n_func}/{n})")
+    print(f"TestPassRate  = {summary['TestPassRate']:.4f} ({passed_tests}/{total_tests})")
+    print(f"errors        = {summary['error_distribution']}")
     print(f"-> {csv_path}")
     print(f"-> {summary_path}")
     return 0
