@@ -17,7 +17,12 @@ from collections import Counter, defaultdict
 
 from utils import REPO, load_pipeline_config, load_tasks, tasks_file_from
 
-ERROR_ORDER = ["compile_error", "runtime_error", "timeout", "wrong_answer", "pass"]
+ERROR_ORDER = ["compile_error", "runtime_error", "timeout", "wrong_answer", "unexpected_output", "pass"]
+
+
+def is_functional_pass(verdict: str, passed: int, total: int) -> bool:
+    """Return whether a task completed all tests with a clean verdict."""
+    return verdict == "pass" and passed == total
 
 
 def main() -> int:
@@ -67,7 +72,7 @@ def main() -> int:
         rows.append({
             "id": tid, "category": task.get("category", ""),
             "compile": "1",
-            "functional": "1" if passed == total else "0",
+            "functional": "1" if is_functional_pass(verdict, passed, total) else "0",
             "test_pass_rate": f"{passed / total:.2f}" if total else "0.0",
             "error_type": error_type,
             "note": (res.get("stderr", "").splitlines() or [""])[-1][:200],
