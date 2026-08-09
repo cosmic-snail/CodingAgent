@@ -515,10 +515,9 @@ def _validate_quality_rows(
                 "available sanitizer"
             )
         expected_verdict = strict_verdict if strict_verdict != "pass" else sanitizer_verdict
-        expected_findings = []
-        for item in (strict_verdict, sanitizer_verdict):
-            if item != "pass" and item not in expected_findings:
-                expected_findings.append(item)
+        expected_findings = [
+            item for item in (strict_verdict, sanitizer_verdict) if item != "pass"
+        ]
         if verdict != expected_verdict:
             raise ValueError(f"quality data for {task_id}: verdict is internally inconsistent")
         if findings != expected_findings:

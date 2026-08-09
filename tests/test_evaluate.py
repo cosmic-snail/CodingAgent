@@ -161,6 +161,48 @@ class LoadQualityResultsTests(unittest.TestCase):
 
 
 class QualityModeTests(unittest.TestCase):
+    def test_dual_timeout_preserves_per_channel_finding_multiplicity(self):
+        row = {
+            "task_id": "timed_out",
+            "warning_free": False,
+            "sanitizer_pass": False,
+            "strict_verdict": "timeout",
+            "sanitizer_verdict": "timeout",
+            "verdict": "timeout",
+            "findings": ["timeout", "timeout"],
+        }
+
+        try:
+            evaluate._validate_quality_rows({"timed_out": row}, True)
+        except ValueError as exc:
+            self.fail(f"valid per-channel timeout evidence was rejected: {exc}")
+
+    def test_rejects_wrong_finding_multiplicity_or_lane_order(self):
+        rows = (
+            {
+                "task_id": "timed_out",
+                "warning_free": False,
+                "sanitizer_pass": False,
+                "strict_verdict": "timeout",
+                "sanitizer_verdict": "timeout",
+                "verdict": "timeout",
+                "findings": ["timeout"],
+            },
+            {
+                "task_id": "ordered",
+                "warning_free": False,
+                "sanitizer_pass": False,
+                "strict_verdict": "strict_warning",
+                "sanitizer_verdict": "timeout",
+                "verdict": "strict_warning",
+                "findings": ["timeout", "strict_warning"],
+            },
+        )
+        for row in rows:
+            with self.subTest(task_id=row["task_id"]):
+                with self.assertRaisesRegex(ValueError, "findings"):
+                    evaluate._validate_quality_rows({row["task_id"]: row}, True)
+
     def test_no_generation_row_is_valid_with_or_without_sanitizer_support(self):
         row = {
             "task_id": "missing",
