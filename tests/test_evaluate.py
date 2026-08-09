@@ -161,6 +161,86 @@ class LoadQualityResultsTests(unittest.TestCase):
 
 
 class QualityModeTests(unittest.TestCase):
+    def test_no_generation_row_is_valid_with_or_without_sanitizer_support(self):
+        row = {
+            "task_id": "missing",
+            "warning_free": False,
+            "sanitizer_pass": False,
+            "strict_verdict": "no_generation",
+            "sanitizer_verdict": "no_generation",
+            "verdict": "no_generation",
+            "findings": ["no_generation"],
+        }
+        for sanitizer_available in (True, False):
+            with self.subTest(sanitizer_available=sanitizer_available):
+                try:
+                    evaluate._validate_quality_rows(
+                        {"missing": row}, sanitizer_available
+                    )
+                except ValueError as exc:
+                    self.fail(f"valid producer no_generation row was rejected: {exc}")
+
+    def test_rejects_contradictory_no_generation_rows(self):
+        valid = {
+            "task_id": "missing",
+            "warning_free": False,
+            "sanitizer_pass": False,
+            "strict_verdict": "no_generation",
+            "sanitizer_verdict": "no_generation",
+            "verdict": "no_generation",
+            "findings": ["no_generation"],
+        }
+        mutations = (
+            {"warning_free": True},
+            {"sanitizer_pass": True},
+            {"strict_verdict": "pass"},
+            {"sanitizer_verdict": "pass"},
+            {"verdict": "pass"},
+            {"findings": []},
+            {"findings": ["no_generation", "no_generation"]},
+        )
+        for mutation in mutations:
+            with self.subTest(mutation=mutation):
+                row = dict(valid)
+                row.update(mutation)
+                with self.assertRaisesRegex(ValueError, "missing.*no_generation"):
+                    evaluate._validate_quality_rows({"missing": row}, True)
+
+    def test_aggregates_mixed_pass_and_no_generation_fixture(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            run_dir = _make_quality_repo(root)
+            (root / "generated" / "task_b" / "compile.json").unlink()
+            quality_path = run_dir / "quality_summary.json"
+            quality = json.loads(quality_path.read_text(encoding="utf-8"))
+            quality["tasks"][1] = {
+                "task_id": "task_b",
+                "warning_free": False,
+                "sanitizer_pass": False,
+                "strict_verdict": "no_generation",
+                "sanitizer_verdict": "no_generation",
+                "verdict": "no_generation",
+                "findings": ["no_generation"],
+            }
+            _write_json(quality_path, quality)
+
+            code, _, stderr = _run_main(root, [
+                "--quality-run-id", "quality_run",
+            ])
+
+            self.assertEqual(code, 0, stderr)
+            summary = json.loads(
+                (root / "results" / "aggregates" / "quality_run" / "summary.json")
+                .read_text(encoding="utf-8")
+            )
+            self.assertEqual(summary["total_tasks"], 2)
+            self.assertEqual(summary["quality_tasks"], 2)
+            self.assertEqual(summary["Compile@1"], 0.5)
+            self.assertEqual(summary["Functional@1"], 0.5)
+            self.assertEqual(summary["TestPassRate"], 1.0)
+            self.assertEqual(summary["WarningFree@1"], 0.5)
+            self.assertEqual(summary["SanitizerPass@1"], 0.5)
+
     def test_default_mode_preserves_historical_outputs(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

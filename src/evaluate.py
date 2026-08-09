@@ -477,6 +477,25 @@ def _validate_quality_rows(
         ):
             if not isinstance(value, str) or not value:
                 raise ValueError(f"quality data for {task_id}: {field} must be nonempty text")
+        contains_no_generation = "no_generation" in (
+            strict_verdict, sanitizer_verdict, verdict
+        ) or (
+            isinstance(findings, list) and "no_generation" in findings
+        )
+        if contains_no_generation:
+            expected_no_generation = {
+                "warning_free": False,
+                "sanitizer_pass": False,
+                "strict_verdict": "no_generation",
+                "sanitizer_verdict": "no_generation",
+                "verdict": "no_generation",
+                "findings": ["no_generation"],
+            }
+            if any(row.get(field) != value for field, value in expected_no_generation.items()):
+                raise ValueError(
+                    f"quality data for {task_id}: no_generation row is internally inconsistent"
+                )
+            continue
         if warning_free != (strict_verdict == "pass"):
             raise ValueError(
                 f"quality data for {task_id}: warning_free contradicts strict_verdict"
@@ -496,9 +515,10 @@ def _validate_quality_rows(
                 "available sanitizer"
             )
         expected_verdict = strict_verdict if strict_verdict != "pass" else sanitizer_verdict
-        expected_findings = [
-            item for item in (strict_verdict, sanitizer_verdict) if item != "pass"
-        ]
+        expected_findings = []
+        for item in (strict_verdict, sanitizer_verdict):
+            if item != "pass" and item not in expected_findings:
+                expected_findings.append(item)
         if verdict != expected_verdict:
             raise ValueError(f"quality data for {task_id}: verdict is internally inconsistent")
         if findings != expected_findings:
