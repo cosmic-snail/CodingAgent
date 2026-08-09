@@ -43,11 +43,11 @@ src/evaluate.py ──→ results/results.csv + results/summary.json（冻结基
 ./run_all.sh
 
 # 仅在干净的 disposable worktree/copy：独立质量通道 + 不可变聚合
-./run_all.sh --quality --run-id baseline_v0_1_1_r2
+./run_all.sh --quality --run-id baseline_v0_1_1_r3
 
 # 显式选择具备 PyYAML/requests 的解释器
 PYTHON_BIN=/Users/simon/miniforge3/bin/python \
-  ./run_all.sh --quality --run-id baseline_v0_1_1_r2
+  ./run_all.sh --quality --run-id baseline_v0_1_1_r3
 
 # 不访问远程模型的确定性测试
 /Users/simon/miniforge3/bin/python -m unittest discover -s tests -v
@@ -55,7 +55,7 @@ PYTHON_BIN=/Users/simon/miniforge3/bin/python \
 
 默认模式保持 `generate → compile → run_tests → evaluate` 四步行为，所有额外参数会按原始 argv 边界传给 `generate.py`，并会改写当前副本的基线产物。质量模式不调用生成、基线编译或基线测试，只读取现有输入，创建 `results/runs/<run_id>/`，再发布 `results/aggregates/<run_id>/`；run ID 不得复用，且质量模式拒绝生成参数。
 
-当前最终证据使用 run ID `baseline_v0_1_1_r2`。聚合目录内的 `inputs/baseline/` 保存本次实际读取的 24 份 baseline 输入原始字节，`provenance.json` 记录每份输入的 source path、snapshot path 与 SHA-256，因此源 worktree 后续重跑后仍可独立核验。旧 `baseline_v0_1_1` 仅作为历史运行保留，不作为最终证据。
+当前最终证据使用 run ID `baseline_v0_1_1_r3`。聚合目录内的 `inputs/baseline/` 保存本次实际读取的 24 份 baseline 输入原始字节，`provenance.json` 记录每份输入的 source path、snapshot path 与 SHA-256，因此源 worktree 后续重跑后仍可独立核验。旧 `baseline_v0_1_1` 与 `baseline_v0_1_1_r2` 仅作为历史运行保留，不作为最终证据。
 
 配置：`configs/qwen25coder7b.yaml`（API 地址、采样参数、编译参数、超时）。
 
@@ -95,6 +95,7 @@ logs/            日志
   `session.trust_env = False` 禁用，避免请求被错误转发。
 - 远程机下载模型使用 hf-mirror.com 镜像 + `HF_HUB_DISABLE_XET=1`（直连 HF 与 xet 协议不可用）。
 - 质量评估器不是完整安全沙箱。它只适用于固定、已审阅语料，并且必须在不含敏感凭据的 disposable workspace 中运行；进程组清理、资源限制、最小环境和临时工作目录不能提供文件系统或网络隔离。完整的 filesystem/network/container isolation 属于后续独立子项目。
+- Immutable aggregate 的最终发布依赖操作系统原子 no-replace rename：macOS 使用 `renameatx_np(RENAME_EXCL)`，Linux 使用 `renameat2(RENAME_NOREPLACE)`；平台或 libc 不提供该原语时会明确失败关闭，不回退到可能覆盖目标的普通 rename。
 
 ## 下一步
 

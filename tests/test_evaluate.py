@@ -168,6 +168,18 @@ class LoadQualityResultsTests(unittest.TestCase):
 
 
 class QualityModeTests(unittest.TestCase):
+    def test_atomic_noreplace_platform_selection_fails_closed(self):
+        self.assertEqual(
+            evaluate._noreplace_rename_api("darwin"),
+            ("renameatx_np", evaluate.RENAME_EXCL),
+        )
+        self.assertEqual(
+            evaluate._noreplace_rename_api("linux"),
+            ("renameat2", evaluate.RENAME_NOREPLACE),
+        )
+        with self.assertRaisesRegex(RuntimeError, "atomic no-replace"):
+            evaluate._noreplace_rename_api("win32")
+
     def test_git_commit_is_read_from_pinned_repository_fd(self):
         with ExitStack() as cleanup:
             repo_fd, ancestry = evaluate._pin_absolute_directory(
@@ -1261,17 +1273,11 @@ class QualityModeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             _make_quality_repo(root)
-            original_rename = os.rename
-
-            def fail_final_rename(source, destination, *args, **kwargs):
-                if (
-                    str(source).startswith(".quality_run.staging-")
-                    and destination == "quality_run"
-                ):
-                    raise OSError("publish failed")
-                return original_rename(source, destination, *args, **kwargs)
-
-            with patch.object(evaluate.os, "rename", fail_final_rename):
+            with patch.object(
+                evaluate,
+                "_rename_directory_noreplace",
+                side_effect=OSError("publish failed"),
+            ):
                 code, _, stderr = _run_main(
                     root, ["--quality-run-id", "quality_run"]
                 )
@@ -1288,6 +1294,99 @@ class QualityModeTests(unittest.TestCase):
                 (staging[0] / "status.json").read_text(encoding="utf-8")
             )
             self.assertEqual(failed_status["status"], "failed")
+
+    def test_staging_path_swap_cannot_publish_replacement_directory(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            _make_quality_repo(root)
+            original_publish = evaluate._rename_directory_noreplace
+            swapped = {"value": False}
+
+            def swap_then_publish(root_fd, source, destination):
+                if destination != "quality_run":
+                    return original_publish(root_fd, source, destination)
+                hidden = f"{source}.legitimate"
+                os.rename(source, hidden, src_dir_fd=root_fd, dst_dir_fd=root_fd)
+                os.mkdir(source, mode=0o700, dir_fd=root_fd)
+                replacement_fd = os.open(
+                    source, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                    dir_fd=root_fd,
+                )
+                try:
+                    marker_fd = os.open(
+                        "replacement-marker",
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                        0o600,
+                        dir_fd=replacement_fd,
+                    )
+                    os.close(marker_fd)
+                finally:
+                    os.close(replacement_fd)
+                swapped["value"] = True
+                return original_publish(root_fd, source, destination)
+
+            with patch.object(
+                evaluate, "_rename_directory_noreplace", side_effect=swap_then_publish
+            ):
+                code, _, stderr = _run_main(
+                    root, ["--quality-run-id", "quality_run"]
+                )
+
+            aggregates = root / "results" / "aggregates"
+            self.assertTrue(swapped["value"])
+            self.assertNotEqual(code, 0)
+            self.assertRegex(stderr, "staging.*(identity|replaced|changed)")
+            self.assertFalse((aggregates / "quality_run").exists())
+            legitimate = list(aggregates.glob(".quality_run.staging-*.legitimate"))
+            self.assertEqual(len(legitimate), 1)
+            self.assertTrue((legitimate[0] / "summary.json").is_file())
+            self.assertEqual(
+                json.loads((legitimate[0] / "status.json").read_text())["status"],
+                "failed",
+            )
+            quarantined = list(aggregates.glob(".quality_run.rejected-*"))
+            self.assertEqual(len(quarantined), 1)
+            self.assertTrue((quarantined[0] / "replacement-marker").is_file())
+
+    def test_atomic_publication_never_overwrites_concurrent_final_target(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            _make_quality_repo(root)
+            original_publish = evaluate._rename_directory_noreplace
+
+            def create_target_then_publish(root_fd, source, destination):
+                if destination != "quality_run":
+                    return original_publish(root_fd, source, destination)
+                os.mkdir(destination, mode=0o700, dir_fd=root_fd)
+                target_fd = os.open(
+                    destination, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                    dir_fd=root_fd,
+                )
+                try:
+                    marker_fd = os.open(
+                        "concurrent-marker",
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                        0o600,
+                        dir_fd=target_fd,
+                    )
+                    os.close(marker_fd)
+                finally:
+                    os.close(target_fd)
+                return original_publish(root_fd, source, destination)
+
+            with patch.object(
+                evaluate,
+                "_rename_directory_noreplace",
+                side_effect=create_target_then_publish,
+            ):
+                code, _, stderr = _run_main(
+                    root, ["--quality-run-id", "quality_run"]
+                )
+
+            target = root / "results" / "aggregates" / "quality_run"
+            self.assertNotEqual(code, 0)
+            self.assertRegex(stderr, "exist|publish")
+            self.assertEqual({path.name for path in target.iterdir()}, {"concurrent-marker"})
 
     def test_initial_staging_write_failure_cleans_unmarked_directory(self):
         with tempfile.TemporaryDirectory() as temporary:

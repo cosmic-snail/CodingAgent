@@ -94,7 +94,7 @@ results/                     冻结基线；runs/<id>；aggregates/<id>
 # 必须先进入已确认完整的、可丢弃副本；不能是 /Users/simon/CodingAgent。
 cd /path/to/disposable-verified-copy
 ./run_all.sh                    # 默认：generate → compile → test → evaluate，会改写副本
-./run_all.sh --quality --run-id baseline_v0_1_1_r2  # 不重新生成；发布版本化质量/聚合证据
+./run_all.sh --quality --run-id baseline_v0_1_1_r3  # 不重新生成；发布版本化质量/聚合证据
 PYTHON_BIN=/Users/simon/miniforge3/bin/python ./run_all.sh --quality --run-id <new_run_id>
 ```
 
@@ -106,7 +106,7 @@ PYTHON_BIN=/Users/simon/miniforge3/bin/python ./run_all.sh --quality --run-id <n
 
 `WarningFree@1` 只检查模型生成的 `code.c`，不把自动生成 harness 的告警归因给模型。`SanitizerPass@1` 的分母只包括本机 sanitizer probe 成功后实际执行的任务。严格告警或 sanitizer finding 不会回写 Compile@1。
 
-最终证据为 `results/runs/baseline_v0_1_1_r2/` 与 `results/aggregates/baseline_v0_1_1_r2/`。后者的 `inputs/baseline/` 自包含聚合时实际读取的 24 份 baseline 输入字节，并由 `provenance.json` 的 source path、snapshot path、SHA-256 三元组逐项绑定。旧 `baseline_v0_1_1` 因后续 disposable worktree 基线重跑而只保留作历史记录，不再作为最终证据，也不得覆盖。
+最终证据为 `results/runs/baseline_v0_1_1_r3/` 与 `results/aggregates/baseline_v0_1_1_r3/`。后者的 `inputs/baseline/` 自包含聚合时实际读取的 24 份 baseline 输入字节，并由 `provenance.json` 的 source path、snapshot path、SHA-256 三元组逐项绑定。旧 `baseline_v0_1_1` 与 `baseline_v0_1_1_r2` 只保留作历史记录，不再作为最终证据，也不得覆盖。
 
 ## 6. 踩坑记录（务必先读，避免重复踩）
 
@@ -144,6 +144,7 @@ PYTHON_BIN=/Users/simon/miniforge3/bin/python ./run_all.sh --quality --run-id <n
 - 质量评估器**不是完整安全沙箱**。它提供临时工作目录、最小环境、资源限制和进程组清理，但没有 filesystem/network isolation；只能运行固定、已审阅语料，且 disposable workspace 内不得含敏感凭据。
 - 完整 filesystem/network/container isolation 是后续独立子项目，不是 Baseline v0.1.1 已实现能力。
 - ASan/UBSan 可用性依赖本机编译器与运行时；元数据中的 structured probe 决定 `SanitizerPass@1` 是否有有效分母。
+- Immutable aggregate 发布要求 macOS `renameatx_np(RENAME_EXCL)` 或 Linux `renameat2(RENAME_NOREPLACE)`；缺少原子 no-replace 原语的平台会失败关闭。
 - 尚无工业 trace schema、scan harness 或工业控制试点，这些属于 v0.2。
 
 ## 10. 交接验证清单

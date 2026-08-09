@@ -42,4 +42,4 @@
 
 v0.1.1 的质量评估器只面向固定、已审阅语料，并要求在不含敏感凭据的 disposable workspace 中运行。现有资源限制、最小环境、临时目录和进程组清理不是完整安全沙箱；filesystem/network/container isolation 留给后续独立子项目。
 
-v0.1.1 的最终可复现证据使用 run ID `baseline_v0_1_1_r2`。其 immutable aggregate 自包含本次评估实际读取的 baseline 输入快照；旧 `baseline_v0_1_1` 只作为历史运行保留。
+v0.1.1 的最终可复现证据使用 run ID `baseline_v0_1_1_r3`。其 immutable aggregate 自包含本次评估实际读取的 baseline 输入快照，并以平台原子 no-replace rename 发布；旧 `baseline_v0_1_1` 与 `baseline_v0_1_1_r2` 只作为历史运行保留。

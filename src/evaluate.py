@@ -12,7 +12,9 @@ Default output: results/results.csv, results/summary.json
 Quality aggregation output: results/aggregates/<run_id>/
 """
 import argparse
+import ctypes
 import csv
+import errno
 import hashlib
 import json
 import os
@@ -33,6 +35,8 @@ ERROR_ORDER = ["compile_error", "runtime_error", "timeout", "wrong_answer", "une
 SAFE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*\Z")
 SAFE_PATH_COMPONENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 SAFE_GIT_PATH_COMPONENT_RE = re.compile(r"[A-Za-z0-9._-]+\Z")
+RENAME_EXCL = 0x00000004
+RENAME_NOREPLACE = 0x00000001
 
 
 def load_quality_results(path: Path) -> dict:
@@ -864,6 +868,87 @@ def _entry_exists_at(directory_fd: int, name: str) -> bool:
     return True
 
 
+def _noreplace_rename_api(platform: str) -> tuple[str, int]:
+    if platform == "darwin":
+        return "renameatx_np", RENAME_EXCL
+    if platform.startswith("linux"):
+        return "renameat2", RENAME_NOREPLACE
+    raise RuntimeError(
+        f"atomic no-replace aggregate publication is unsupported on {platform}"
+    )
+
+
+def _rename_directory_noreplace(
+    root_fd: int, source: str, destination: str
+) -> None:
+    """Atomically rename a directory without replacing an existing destination."""
+    symbol, no_replace_flag = _noreplace_rename_api(sys.platform)
+    libc = ctypes.CDLL(None, use_errno=True)
+    try:
+        rename_noreplace = getattr(libc, symbol)
+    except AttributeError as exc:
+        raise RuntimeError(
+            f"atomic no-replace aggregate publication is unavailable: {symbol}"
+        ) from exc
+    rename_noreplace.argtypes = (
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_uint,
+    )
+    rename_noreplace.restype = ctypes.c_int
+    ctypes.set_errno(0)
+    result = rename_noreplace(
+        root_fd,
+        os.fsencode(source),
+        root_fd,
+        os.fsencode(destination),
+        no_replace_flag,
+    )
+    if result == 0:
+        return
+    error_number = ctypes.get_errno()
+    if error_number in (errno.EEXIST, errno.ENOTEMPTY):
+        raise FileExistsError(
+            error_number,
+            f"aggregate destination already exists: {destination}",
+            destination,
+        )
+    raise OSError(error_number, os.strerror(error_number), destination)
+
+
+def _require_directory_entry_identity(
+    root_fd: int, name: str, pinned_fd: int, label: str
+) -> None:
+    try:
+        visible = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+    except OSError as exc:
+        raise RuntimeError(f"{label} changed or disappeared: {name}") from exc
+    pinned = os.fstat(pinned_fd)
+    if (
+        not stat.S_ISDIR(visible.st_mode)
+        or not stat.S_ISDIR(pinned.st_mode)
+        or visible.st_dev != pinned.st_dev
+        or visible.st_ino != pinned.st_ino
+    ):
+        raise RuntimeError(f"{label} identity changed or was replaced: {name}")
+
+
+def _require_same_directory_identity(
+    first_fd: int, second_fd: int, label: str
+) -> None:
+    first = os.fstat(first_fd)
+    second = os.fstat(second_fd)
+    if (
+        not stat.S_ISDIR(first.st_mode)
+        or not stat.S_ISDIR(second.st_mode)
+        or first.st_dev != second.st_dev
+        or first.st_ino != second.st_ino
+    ):
+        raise RuntimeError(f"{label} file descriptors identify different directories")
+
+
 def _clean_directory_contents(directory_fd: int) -> None:
     for name in os.listdir(directory_fd):
         item = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
@@ -962,12 +1047,50 @@ def _publish_aggregate(
                 raise FileExistsError(
                     f"aggregate already exists: {aggregates_dir / validated_run_id}"
                 )
-            os.rename(
-                staging_name,
-                validated_run_id,
-                src_dir_fd=root_fd,
-                dst_dir_fd=root_fd,
+            _require_directory_entry_identity(
+                root_fd, staging_name, staging_fd, "aggregate staging pathname"
             )
+            _rename_directory_noreplace(root_fd, staging_name, validated_run_id)
+            final_fd = None
+            try:
+                final_fd = _open_child_directory(
+                    root_fd, validated_run_id, "published aggregate directory"
+                )
+                _require_same_directory_identity(
+                    final_fd,
+                    staging_fd,
+                    "published aggregate staging identity",
+                )
+                _require_directory_entry_identity(
+                    root_fd,
+                    validated_run_id,
+                    final_fd,
+                    "published aggregate pathname identity",
+                )
+            except Exception as identity_error:
+                if final_fd is not None:
+                    os.close(final_fd)
+                    final_fd = None
+                rejected_name = (
+                    f".{validated_run_id}.rejected-{uuid.uuid4().hex}"
+                )
+                try:
+                    _rename_directory_noreplace(
+                        root_fd, validated_run_id, rejected_name
+                    )
+                    os.fsync(root_fd)
+                except Exception as quarantine_error:
+                    raise RuntimeError(
+                        "published aggregate staging identity mismatch; "
+                        f"failed to quarantine concurrent replacement: {quarantine_error}"
+                    ) from identity_error
+                raise RuntimeError(
+                    "published aggregate staging identity changed or was replaced; "
+                    f"concurrent directory preserved as {rejected_name}"
+                ) from identity_error
+            finally:
+                if final_fd is not None:
+                    os.close(final_fd)
             published = True
             os.fsync(root_fd)
             _validate_pinned_ancestry(publication_ancestry)
