@@ -3,19 +3,20 @@ import hashlib
 import json
 import shutil
 import subprocess
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Optional
 
 from utils import REPO
 
 
-def make_run_id(now: datetime | None = None) -> str:
+def make_run_id(now: Optional[datetime] = None) -> str:
     """Return a UTC, filesystem-safe identifier; naive datetimes are rejected."""
     if now is None:
-        now = datetime.now(UTC)
+        now = datetime.now(timezone.utc)
     elif now.tzinfo is None or now.utcoffset() is None:
         raise ValueError("now must be timezone-aware")
-    return now.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
+    return now.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
 
 def file_sha256(path: Path) -> str:
@@ -48,7 +49,7 @@ def collect_run_metadata(
     compiler_version = command_output([compiler_path, "--version"]).splitlines()[0]
     return {
         "run_id": run_id,
-        "created_at_utc": datetime.now(UTC)
+        "created_at_utc": datetime.now(timezone.utc)
         .replace(microsecond=0)
         .isoformat()
         .replace("+00:00", "Z"),

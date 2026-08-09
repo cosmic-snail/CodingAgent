@@ -4,7 +4,7 @@ import json
 import sys
 import tempfile
 import unittest
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 
@@ -21,7 +21,7 @@ from run_context import (
 
 class RunContextTests(unittest.TestCase):
     def test_make_run_id_uses_utc_filesystem_safe_format(self):
-        now = datetime(2026, 8, 9, 7, 5, 4, tzinfo=UTC)
+        now = datetime(2026, 8, 9, 7, 5, 4, tzinfo=timezone.utc)
         self.assertEqual(make_run_id(now), "20260809T070504Z")
 
     def test_make_run_id_rejects_naive_datetimes(self):
