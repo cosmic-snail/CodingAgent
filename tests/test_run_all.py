@@ -15,7 +15,10 @@ class RunAllTests(unittest.TestCase):
             log = Path(directory) / "python.log"
             fake_python = Path(directory) / "python"
             fake_python.write_text(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$RUN_ALL_TEST_LOG\"\n",
+                "#!/bin/sh\n"
+                "printf '[' >> \"$RUN_ALL_TEST_LOG\"\n"
+                "for argument in \"$@\"; do printf '<%s>' \"$argument\" >> \"$RUN_ALL_TEST_LOG\"; done\n"
+                "printf ']\\n' >> \"$RUN_ALL_TEST_LOG\"\n",
                 encoding="utf-8",
             )
             fake_python.chmod(0o755)
@@ -40,10 +43,25 @@ class RunAllTests(unittest.TestCase):
         self.assertEqual(
             calls,
             [
-                "src/generate.py",
-                "src/compile_c.py",
-                "src/run_tests.py",
-                "src/evaluate.py",
+                "[<src/generate.py>]",
+                "[<src/compile_c.py>]",
+                "[<src/run_tests.py>]",
+                "[<src/evaluate.py>]",
+            ],
+        )
+
+    def test_default_mode_forwards_generate_arguments_with_exact_boundaries(self):
+        completed, calls = self._run(
+            "--task", "c001_max_of", "--note", "value with spaces", "--force"
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(
+            calls,
+            [
+                "[<src/generate.py><--task><c001_max_of><--note><value with spaces><--force>]",
+                "[<src/compile_c.py>]",
+                "[<src/run_tests.py>]",
+                "[<src/evaluate.py>]",
             ],
         )
 
@@ -53,10 +71,18 @@ class RunAllTests(unittest.TestCase):
         self.assertEqual(
             calls,
             [
-                "src/quality_c.py --run-id baseline_v0_1_1",
-                "src/evaluate.py --quality-run-id baseline_v0_1_1",
+                "[<src/quality_c.py><--run-id><baseline_v0_1_1>]",
+                "[<src/evaluate.py><--quality-run-id><baseline_v0_1_1>]",
             ],
         )
+
+    def test_quality_mode_rejects_generate_arguments(self):
+        completed, calls = self._run(
+            "--quality", "--run-id", "quality_run", "--task", "c001_max_of"
+        )
+        self.assertNotEqual(completed.returncode, 0)
+        self.assertIn("generate", completed.stderr)
+        self.assertEqual(calls, [])
 
     def test_quality_mode_requires_run_id(self):
         completed, calls = self._run("--quality")
@@ -72,7 +98,6 @@ class RunAllTests(unittest.TestCase):
 
     def test_rejects_unknown_duplicate_and_unsafe_arguments(self):
         cases = (
-            ("--unknown",),
             ("--quality", "--quality", "--run-id", "run1"),
             ("--quality", "--run-id", "run1", "--run-id", "run2"),
             ("--quality", "--run-id"),

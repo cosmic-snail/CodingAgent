@@ -398,8 +398,7 @@ def _require_matching_run_id(payload: dict, requested_run_id: str, label: str) -
         )
 
 
-def _write_json_at_exclusive(directory_fd: int, name: str, value: dict) -> None:
-    data = (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+def _write_bytes_at_exclusive(directory_fd: int, name: str, data: bytes) -> None:
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
     descriptor = os.open(name, flags, 0o600, dir_fd=directory_fd)
     try:
@@ -411,6 +410,37 @@ def _write_json_at_exclusive(directory_fd: int, name: str, value: dict) -> None:
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
+
+
+def _write_json_at_exclusive(directory_fd: int, name: str, value: dict) -> None:
+    data = (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    _write_bytes_at_exclusive(directory_fd, name, data)
+
+
+def _write_snapshot_at(
+    staging_fd: int, components: tuple[str, ...], data: bytes
+) -> None:
+    if not isinstance(components, tuple):
+        raise ValueError("aggregate snapshot path must be a tuple of safe components")
+    validated = _safe_relative_components(
+        "/".join(components), "aggregate snapshot path"
+    )
+    if validated != components or not components:
+        raise ValueError("aggregate snapshot path must be a relative safe path")
+    opened = []
+    parent_fd = staging_fd
+    try:
+        for component in components[:-1]:
+            child_fd = _open_child_directory(
+                parent_fd, component, "aggregate snapshot directory", create=True
+            )
+            opened.append(child_fd)
+            parent_fd = child_fd
+        _write_bytes_at_exclusive(parent_fd, components[-1], data)
+        os.fsync(parent_fd)
+    finally:
+        for descriptor in reversed(opened):
+            os.close(descriptor)
 
 
 def _write_json_at_atomic(directory_fd: int, name: str, value: dict) -> None:
@@ -614,11 +644,22 @@ def _read_baseline_json_at(
     try:
         data = _read_regular_file_at(directory_fd, components, label)
     except FileNotFoundError:
-        manifest.append({"path": display_path, "sha256": None})
+        manifest.append({
+            "source_path": display_path,
+            "snapshot_path": None,
+            "sha256": None,
+        })
         return None
+    source_components = _safe_relative_components(
+        display_path, "baseline input source path"
+    )
+    snapshot_components = ("inputs", "baseline", *source_components)
     manifest.append({
-        "path": display_path,
+        "source_path": display_path,
+        "snapshot_path": str(Path(*snapshot_components)),
         "sha256": hashlib.sha256(data).hexdigest(),
+        "_snapshot_components": snapshot_components,
+        "_data": data,
     })
     return _parse_json_object(data, label)
 
@@ -823,12 +864,27 @@ def _entry_exists_at(directory_fd: int, name: str) -> bool:
     return True
 
 
+def _clean_directory_contents(directory_fd: int) -> None:
+    for name in os.listdir(directory_fd):
+        item = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+        if stat.S_ISDIR(item.st_mode):
+            child_fd = _open_child_directory(
+                directory_fd, name, "aggregate staging cleanup"
+            )
+            try:
+                _clean_directory_contents(child_fd)
+            finally:
+                os.close(child_fd)
+            os.rmdir(name, dir_fd=directory_fd)
+        else:
+            os.unlink(name, dir_fd=directory_fd)
+
+
 def _clean_staging_at(
     root_fd: int, staging_fd: int, staging_name: str
 ) -> None:
     try:
-        for name in os.listdir(staging_fd):
-            os.unlink(name, dir_fd=staging_fd)
+        _clean_directory_contents(staging_fd)
         os.fsync(staging_fd)
     finally:
         try:
@@ -844,6 +900,7 @@ def _publish_aggregate(
     run_id: str,
     summary: dict,
     provenance: dict,
+    baseline_snapshots: list[dict],
 ) -> Path:
     aggregates_dir = results_dir / "aggregates"
     validated_run_id = validate_run_id(run_id)
@@ -885,6 +942,12 @@ def _publish_aggregate(
                 {"run_id": run_id, "status": "running"},
             )
             _write_json_at_atomic(staging_fd, "summary.json", summary)
+            for snapshot in baseline_snapshots:
+                _write_snapshot_at(
+                    staging_fd,
+                    snapshot["_snapshot_components"],
+                    snapshot["_data"],
+                )
             _write_json_at_atomic(staging_fd, "provenance.json", provenance)
             _write_json_at_atomic(
                 staging_fd,
@@ -1052,6 +1115,15 @@ def _run_quality_with_repo(
         repo_fd, tuple(REPO.parts[1:]), repo_ancestry[0][0], cleanup
     )
     ancestry.extend(git_ancestry)
+    baseline_provenance = [
+        {
+            "source_path": item["source_path"],
+            "snapshot_path": item["snapshot_path"],
+            "sha256": item["sha256"],
+        }
+        for item in baseline_inputs
+    ]
+    baseline_snapshots = [item for item in baseline_inputs if item["sha256"] is not None]
     provenance = {
         "source_quality_run": {
             "run_id": run_id,
@@ -1060,11 +1132,17 @@ def _run_quality_with_repo(
         "aggregate_git_commit": aggregate_git_commit,
         "config": {"path": config_display, "sha256": config_hash},
         "tasks": {"path": tasks_display, "sha256": tasks_hash},
-        "baseline_inputs": baseline_inputs,
+        "baseline_inputs": baseline_provenance,
         "source_artifacts": source_artifacts,
     }
     aggregate_dir = _publish_aggregate(
-        results_dir, results_fd, ancestry, run_id, summary, provenance
+        results_dir,
+        results_fd,
+        ancestry,
+        run_id,
+        summary,
+        provenance,
+        baseline_snapshots,
     )
     summary_path = aggregate_dir / "summary.json"
 

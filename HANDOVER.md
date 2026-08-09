@@ -94,7 +94,7 @@ results/                     冻结基线；runs/<id>；aggregates/<id>
 # 必须先进入已确认完整的、可丢弃副本；不能是 /Users/simon/CodingAgent。
 cd /path/to/disposable-verified-copy
 ./run_all.sh                    # 默认：generate → compile → test → evaluate，会改写副本
-./run_all.sh --quality --run-id baseline_v0_1_1  # 不重新生成；发布版本化质量/聚合证据
+./run_all.sh --quality --run-id baseline_v0_1_1_r2  # 不重新生成；发布版本化质量/聚合证据
 PYTHON_BIN=/Users/simon/miniforge3/bin/python ./run_all.sh --quality --run-id <new_run_id>
 ```
 
@@ -105,6 +105,8 @@ PYTHON_BIN=/Users/simon/miniforge3/bin/python ./run_all.sh --quality --run-id <n
 | 12/12 = 1.0000 | 12/12 = 1.0000 | 73/73 = 1.0000 | 12/12 = 1.0000 | 12/12 = 1.0000 |
 
 `WarningFree@1` 只检查模型生成的 `code.c`，不把自动生成 harness 的告警归因给模型。`SanitizerPass@1` 的分母只包括本机 sanitizer probe 成功后实际执行的任务。严格告警或 sanitizer finding 不会回写 Compile@1。
+
+最终证据为 `results/runs/baseline_v0_1_1_r2/` 与 `results/aggregates/baseline_v0_1_1_r2/`。后者的 `inputs/baseline/` 自包含聚合时实际读取的 24 份 baseline 输入字节，并由 `provenance.json` 的 source path、snapshot path、SHA-256 三元组逐项绑定。旧 `baseline_v0_1_1` 因后续 disposable worktree 基线重跑而只保留作历史记录，不再作为最终证据，也不得覆盖。
 
 ## 6. 踩坑记录（务必先读，避免重复踩）
 

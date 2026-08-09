@@ -723,7 +723,7 @@ class QualityModeTests(unittest.TestCase):
             self.assertTrue(summary_path.read_bytes().endswith(b"\n"))
             self.assertEqual(
                 set(path.name for path in aggregate_dir.iterdir()),
-                {"summary.json", "provenance.json", "status.json"},
+                {"summary.json", "provenance.json", "status.json", "inputs"},
             )
             aggregate_status = json.loads(
                 (aggregate_dir / "status.json").read_text(encoding="utf-8")
@@ -744,9 +744,16 @@ class QualityModeTests(unittest.TestCase):
             )
             self.assertEqual(len(provenance["baseline_inputs"]), 4)
             self.assertTrue(all(
-                "path" in item and "sha256" in item
+                set(item) == {"source_path", "snapshot_path", "sha256"}
                 for item in provenance["baseline_inputs"]
             ))
+            for item in provenance["baseline_inputs"]:
+                snapshot = aggregate_dir / item["snapshot_path"]
+                self.assertTrue(snapshot.is_file())
+                self.assertEqual(
+                    hashlib.sha256(snapshot.read_bytes()).hexdigest(),
+                    item["sha256"],
+                )
             for artifact_name, artifact in provenance["source_artifacts"].items():
                 self.assertEqual(
                     artifact["sha256"], hashlib.sha256(source_before[artifact_name]).hexdigest()
@@ -758,6 +765,93 @@ class QualityModeTests(unittest.TestCase):
                 source_before,
             )
             self.assertIn(str(summary_path), stdout)
+
+    def test_baseline_snapshots_remain_verifiable_after_sources_change_or_disappear(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            _make_quality_repo(root)
+            sources = sorted((root / "generated").glob("*/compile.json")) + sorted(
+                (root / "results").glob("task_*.json")
+            )
+            expected = {
+                str(path.relative_to(root)): path.read_bytes() for path in sources
+            }
+
+            code, _, stderr = _run_main(
+                root, ["--quality-run-id", "quality_run"]
+            )
+            self.assertEqual(code, 0, stderr)
+            for index, path in enumerate(sources):
+                if index % 2:
+                    path.unlink()
+                else:
+                    path.write_bytes(b"rewritten source\n")
+
+            aggregate = root / "results" / "aggregates" / "quality_run"
+            provenance = json.loads(
+                (aggregate / "provenance.json").read_text(encoding="utf-8")
+            )
+            for item in provenance["baseline_inputs"]:
+                snapshot = aggregate / item["snapshot_path"]
+                data = snapshot.read_bytes()
+                self.assertEqual(data, expected[item["source_path"]])
+                self.assertEqual(hashlib.sha256(data).hexdigest(), item["sha256"])
+            summary = json.loads(
+                (aggregate / "summary.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(summary["Compile@1"], 1.0)
+            self.assertEqual(summary["Functional@1"], 1.0)
+
+    def test_snapshot_write_failure_leaves_failed_staging_and_releases_lock(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            _make_quality_repo(root)
+            with patch.object(
+                evaluate, "_write_snapshot_at", side_effect=OSError("snapshot failed")
+            ):
+                code, _, stderr = _run_main(
+                    root, ["--quality-run-id", "quality_run"]
+                )
+
+            aggregates = root / "results" / "aggregates"
+            staging = list(aggregates.glob(".quality_run.staging-*"))
+            self.assertNotEqual(code, 0)
+            self.assertIn("snapshot failed", stderr)
+            self.assertFalse((aggregates / "quality_run").exists())
+            self.assertFalse((aggregates / ".quality_run.lock").exists())
+            self.assertEqual(len(staging), 1)
+            failed = json.loads(
+                (staging[0] / "status.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(failed["status"], "failed")
+
+    def test_snapshot_writer_rejects_unsafe_paths_and_parent_symlinks(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            outside = root / "outside"
+            outside.mkdir()
+            staging = root / "staging"
+            (staging / "inputs" / "baseline").mkdir(parents=True)
+            (staging / "inputs" / "baseline" / "generated").symlink_to(
+                outside, target_is_directory=True
+            )
+            staging_fd = os.open(staging, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                with self.assertRaises((OSError, ValueError)):
+                    evaluate._write_snapshot_at(
+                        staging_fd,
+                        ("inputs", "baseline", "generated", "task", "compile.json"),
+                        b"evidence",
+                    )
+                with self.assertRaisesRegex(ValueError, "relative safe"):
+                    evaluate._write_snapshot_at(
+                        staging_fd,
+                        ("inputs", "baseline", "..", "escape.json"),
+                        b"escape",
+                    )
+            finally:
+                os.close(staging_fd)
+            self.assertEqual(list(outside.iterdir()), [])
 
     def test_reads_config_and_tasks_once_before_publishing(self):
         with tempfile.TemporaryDirectory() as temporary:

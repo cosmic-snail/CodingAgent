@@ -25,6 +25,7 @@ select_python() {
 
 run_pipeline() {
   local project_root="$1" quality=0 run_id="" saw_run_id=0
+  local -a generate_args=()
   shift
 
   while (($#)); do
@@ -43,14 +44,18 @@ run_pipeline() {
         shift 2
         ;;
       *)
-        fail "unknown argument: $1"
-        return $?
+        generate_args+=("$1")
+        shift
         ;;
     esac
   done
 
   if ((quality)); then
     [[ -n "$run_id" ]] || { fail "--quality requires --run-id"; return $?; }
+    ((${#generate_args[@]} == 0)) || {
+      fail "generate arguments are not valid with --quality: ${generate_args[*]}"
+      return $?
+    }
   elif ((saw_run_id)); then
     fail "--run-id is only valid with --quality"
     return $?
@@ -82,7 +87,11 @@ run_pipeline() {
   fi
 
   echo "=== [1/4] generate ==="
-  "$python_bin" src/generate.py
+  if ((${#generate_args[@]})); then
+    "$python_bin" src/generate.py "${generate_args[@]}"
+  else
+    "$python_bin" src/generate.py
+  fi
   echo "=== [2/4] compile ==="
   "$python_bin" src/compile_c.py
   echo "=== [3/4] run tests ==="

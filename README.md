@@ -43,17 +43,19 @@ src/evaluate.py ──→ results/results.csv + results/summary.json（冻结基
 ./run_all.sh
 
 # 仅在干净的 disposable worktree/copy：独立质量通道 + 不可变聚合
-./run_all.sh --quality --run-id baseline_v0_1_1
+./run_all.sh --quality --run-id baseline_v0_1_1_r2
 
 # 显式选择具备 PyYAML/requests 的解释器
 PYTHON_BIN=/Users/simon/miniforge3/bin/python \
-  ./run_all.sh --quality --run-id baseline_v0_1_1
+  ./run_all.sh --quality --run-id baseline_v0_1_1_r2
 
 # 不访问远程模型的确定性测试
 /Users/simon/miniforge3/bin/python -m unittest discover -s tests -v
 ```
 
-默认模式保持 `generate → compile → run_tests → evaluate` 四步行为，并会改写当前副本的基线产物。质量模式不调用生成、基线编译或基线测试，只读取冻结输入，创建 `results/runs/<run_id>/`，再发布 `results/aggregates/<run_id>/`；run ID 不得复用。
+默认模式保持 `generate → compile → run_tests → evaluate` 四步行为，所有额外参数会按原始 argv 边界传给 `generate.py`，并会改写当前副本的基线产物。质量模式不调用生成、基线编译或基线测试，只读取现有输入，创建 `results/runs/<run_id>/`，再发布 `results/aggregates/<run_id>/`；run ID 不得复用，且质量模式拒绝生成参数。
+
+当前最终证据使用 run ID `baseline_v0_1_1_r2`。聚合目录内的 `inputs/baseline/` 保存本次实际读取的 24 份 baseline 输入原始字节，`provenance.json` 记录每份输入的 source path、snapshot path 与 SHA-256，因此源 worktree 后续重跑后仍可独立核验。旧 `baseline_v0_1_1` 仅作为历史运行保留，不作为最终证据。
 
 配置：`configs/qwen25coder7b.yaml`（API 地址、采样参数、编译参数、超时）。
 
