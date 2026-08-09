@@ -498,6 +498,40 @@ class QualityModeTests(unittest.TestCase):
             self.assertEqual(summary["WarningFree@1"], 0.5)
             self.assertEqual(summary["SanitizerPass@1"], 0.5)
 
+    def test_missing_generated_task_directory_preserves_no_generation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            run_dir = _make_quality_repo(root)
+            compile_path = root / "generated" / "task_b" / "compile.json"
+            compile_path.unlink()
+            compile_path.parent.rmdir()
+            quality_path = run_dir / "quality_summary.json"
+            quality = json.loads(quality_path.read_text(encoding="utf-8"))
+            quality["tasks"][1] = {
+                "task_id": "task_b",
+                "warning_free": False,
+                "sanitizer_pass": False,
+                "strict_verdict": "no_generation",
+                "sanitizer_verdict": "no_generation",
+                "verdict": "no_generation",
+                "findings": ["no_generation"],
+            }
+            _write_json(quality_path, quality)
+
+            code, _, stderr = _run_main(
+                root, ["--quality-run-id", "quality_run"]
+            )
+
+            self.assertEqual(code, 0, stderr)
+            summary = json.loads(
+                (root / "results" / "aggregates" / "quality_run" / "summary.json")
+                .read_text(encoding="utf-8")
+            )
+            self.assertEqual(summary["Compile@1"], 0.5)
+            self.assertEqual(summary["Functional@1"], 0.5)
+            self.assertEqual(summary["WarningFree@1"], 0.5)
+            self.assertEqual(summary["SanitizerPass@1"], 0.5)
+
     def test_default_mode_preserves_historical_outputs(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

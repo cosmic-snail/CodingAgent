@@ -195,6 +195,8 @@ def _open_child_directory(
             pass
     try:
         descriptor = os.open(name, _directory_flags(), dir_fd=parent_fd)
+    except FileNotFoundError:
+        raise
     except OSError as exc:
         raise OSError(
             f"cannot pin {label} without following symlinks: {name}: {exc}"
