@@ -21,6 +21,7 @@ import stat
 import sys
 import uuid
 from collections import Counter, defaultdict
+from contextlib import ExitStack
 from pathlib import Path
 
 import yaml
@@ -31,6 +32,7 @@ from utils import REPO, load_pipeline_config, load_tasks, tasks_file_from
 
 ERROR_ORDER = ["compile_error", "runtime_error", "timeout", "wrong_answer", "unexpected_output", "pass"]
 SAFE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*\Z")
+SAFE_PATH_COMPONENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 CODE_REPO = Path(__file__).resolve().parent.parent
 
 
@@ -75,6 +77,97 @@ def validate_run_id(run_id: str) -> str:
             "single-component identifier"
         )
     return run_id
+
+
+def _safe_relative_components(value: object, label: str) -> tuple[str, ...]:
+    if not isinstance(value, str) or not value or Path(value).is_absolute():
+        raise ValueError(f"{label} must be a nonempty relative safe path")
+    components = tuple(value.split("/"))
+    if any(
+        component in ("", ".", "..")
+        or not SAFE_PATH_COMPONENT_RE.fullmatch(component)
+        for component in components
+    ):
+        raise ValueError(
+            f"{label} must be a relative safe path without empty, dot, dotdot, "
+            "or unsafe components"
+        )
+    return components
+
+
+def _directory_flags() -> int:
+    if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY"):
+        raise RuntimeError("O_NOFOLLOW and O_DIRECTORY are required to pin directories")
+    return os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+
+def _open_pinned_directory(path: Path, label: str) -> int:
+    try:
+        descriptor = os.open(path, _directory_flags())
+    except OSError as exc:
+        raise OSError(f"cannot pin {label} without following symlinks: {path}: {exc}") from exc
+    if not stat.S_ISDIR(os.fstat(descriptor).st_mode):
+        os.close(descriptor)
+        raise ValueError(f"{label} is not a directory: {path}")
+    return descriptor
+
+
+def _open_child_directory(
+    parent_fd: int, name: str, label: str, *, create: bool = False
+) -> int:
+    if create:
+        try:
+            os.mkdir(name, mode=0o700, dir_fd=parent_fd)
+            os.fsync(parent_fd)
+        except FileExistsError:
+            pass
+    try:
+        descriptor = os.open(name, _directory_flags(), dir_fd=parent_fd)
+    except OSError as exc:
+        raise OSError(
+            f"cannot pin {label} without following symlinks: {name}: {exc}"
+        ) from exc
+    if not stat.S_ISDIR(os.fstat(descriptor).st_mode):
+        os.close(descriptor)
+        raise ValueError(f"{label} must be a non-symlink directory: {name}")
+    return descriptor
+
+
+def _pin_results_directory(
+    repo_fd: int,
+    components: tuple[str, ...],
+    cleanup: ExitStack,
+    base_ancestry: list[tuple[int, str, int]],
+) -> tuple[int, list[tuple[int, str, int]]]:
+    ancestry = list(base_ancestry)
+    parent_fd = repo_fd
+    for component in components:
+        child_fd = _open_child_directory(
+            parent_fd, component, "pipeline results_dir", create=True
+        )
+        cleanup.callback(os.close, child_fd)
+        ancestry.append((parent_fd, component, child_fd))
+        parent_fd = child_fd
+    return parent_fd, ancestry
+
+
+def _validate_pinned_ancestry(ancestry: list[tuple[int, str, int]]) -> None:
+    for parent_fd, name, child_fd in ancestry:
+        try:
+            visible = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        except OSError as exc:
+            raise RuntimeError(
+                f"aggregate root or directory ancestry changed or disappeared at {name!r}"
+            ) from exc
+        pinned = os.fstat(child_fd)
+        if (
+            not stat.S_ISDIR(visible.st_mode)
+            or visible.st_dev != pinned.st_dev
+            or visible.st_ino != pinned.st_ino
+        ):
+            raise RuntimeError(
+                f"aggregate root or directory ancestry changed or became a symlink at {name!r}"
+            )
 
 
 def _parse_json_object(data: bytes, label: str) -> dict:
@@ -127,19 +220,6 @@ def _require_matching_run_id(payload: dict, requested_run_id: str, label: str) -
         )
 
 
-def _contained_run_path(results_dir: Path, run_id: str) -> Path:
-    runs_dir = (results_dir / "runs").resolve()
-    raw_candidate = runs_dir / validate_run_id(run_id)
-    candidate = raw_candidate.resolve()
-    try:
-        candidate.relative_to(runs_dir)
-    except ValueError as exc:
-        raise ValueError("run directory escapes configured results/runs") from exc
-    if raw_candidate.is_symlink():
-        raise ValueError(f"quality run directory must not be a symlink: {raw_candidate}")
-    return raw_candidate
-
-
 def _write_json_at_exclusive(directory_fd: int, name: str, value: dict) -> None:
     data = (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
@@ -173,22 +253,19 @@ def _write_json_at_atomic(directory_fd: int, name: str, value: dict) -> None:
             pass
 
 
-def _open_quality_run(run_dir: Path) -> int:
-    if not hasattr(os, "O_NOFOLLOW"):
-        raise RuntimeError("O_NOFOLLOW is required to pin quality run artifacts")
-    flags = os.O_RDONLY | os.O_NOFOLLOW
-    if hasattr(os, "O_DIRECTORY"):
-        flags |= os.O_DIRECTORY
+def _open_quality_run_at(results_fd: int, run_id: str) -> int:
+    runs_fd = _open_child_directory(results_fd, "runs", "quality runs directory")
     try:
-        descriptor = os.open(run_dir, flags)
-    except OSError as exc:
-        raise OSError(
-            f"cannot open quality run directory without following symlinks: {run_dir}: {exc}"
-        ) from exc
-    if not stat.S_ISDIR(os.fstat(descriptor).st_mode):
-        os.close(descriptor)
-        raise ValueError(f"quality run path is not a directory: {run_dir}")
-    return descriptor
+        try:
+            return _open_child_directory(
+                runs_fd, validate_run_id(run_id), "quality run directory"
+            )
+        except OSError as exc:
+            raise ValueError(
+                "quality run directory escapes configured results/runs or is a symlink"
+            ) from exc
+    finally:
+        os.close(runs_fd)
 
 
 def _read_run_artifact(directory_fd: int, name: str) -> tuple[dict, str]:
@@ -561,22 +638,6 @@ def _entry_exists_at(directory_fd: int, name: str) -> bool:
     return True
 
 
-def _aggregate_root_matches(path: Path, pinned_stat: os.stat_result) -> bool:
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    try:
-        descriptor = os.open(path, flags)
-    except OSError:
-        return False
-    try:
-        current_stat = os.fstat(descriptor)
-        return (
-            current_stat.st_dev == pinned_stat.st_dev
-            and current_stat.st_ino == pinned_stat.st_ino
-        )
-    finally:
-        os.close(descriptor)
-
-
 def _clean_staging_at(
     root_fd: int, staging_fd: int, staging_name: str
 ) -> None:
@@ -592,27 +653,20 @@ def _clean_staging_at(
 
 
 def _publish_aggregate(
-    results_dir: Path, run_id: str, summary: dict, provenance: dict
+    results_dir: Path,
+    results_fd: int,
+    ancestry: list[tuple[int, str, int]],
+    run_id: str,
+    summary: dict,
+    provenance: dict,
 ) -> Path:
     aggregates_dir = results_dir / "aggregates"
-    if aggregates_dir.is_symlink():
-        raise ValueError(f"aggregate root must not be a symlink: {aggregates_dir}")
-    aggregates_dir.mkdir(parents=True, exist_ok=True)
-    resolved_results = results_dir.resolve()
-    resolved_aggregates = aggregates_dir.resolve()
-    try:
-        resolved_aggregates.relative_to(resolved_results)
-    except ValueError as exc:
-        raise ValueError("aggregate root escapes configured results directory") from exc
     validated_run_id = validate_run_id(run_id)
-    root_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    try:
-        root_fd = os.open(aggregates_dir, root_flags)
-    except OSError as exc:
-        raise OSError(
-            f"cannot pin aggregate root without following symlinks: {aggregates_dir}: {exc}"
-        ) from exc
-    pinned_stat = os.fstat(root_fd)
+    root_flags = _directory_flags()
+    root_fd = _open_child_directory(
+        results_fd, "aggregates", "aggregate root", create=True
+    )
+    publication_ancestry = [*ancestry, (results_fd, "aggregates", root_fd)]
     lock_name = f".{validated_run_id}.lock"
     lock_fd = None
     staging_fd = None
@@ -668,10 +722,7 @@ def _publish_aggregate(
             )
             published = True
             os.fsync(root_fd)
-            if not _aggregate_root_matches(aggregates_dir, pinned_stat):
-                raise RuntimeError(
-                    "aggregate root changed after it was pinned; refusing to report success"
-                )
+            _validate_pinned_ancestry(publication_ancestry)
         except Exception as exc:
             try:
                 _write_json_at_atomic(
@@ -733,7 +784,12 @@ def _run_baseline() -> int:
     return 0
 
 
-def _run_quality(run_id: str) -> int:
+def _run_quality_with_repo(
+    run_id: str,
+    repo_fd: int,
+    cleanup: ExitStack,
+    repo_ancestry: list[tuple[int, str, int]],
+) -> int:
     cfg_path = REPO / "configs" / "qwen25coder7b.yaml"
     config_bytes = cfg_path.read_bytes()
     config_hash = hashlib.sha256(config_bytes).hexdigest()
@@ -742,9 +798,15 @@ def _run_quality(run_id: str) -> int:
     tasks_bytes = tasks_path.read_bytes()
     tasks_hash = hashlib.sha256(tasks_bytes).hexdigest()
     tasks = _parse_tasks(tasks_bytes, tasks_path)
-    results_dir = REPO / pipe["results_dir"]
-    run_dir = _contained_run_path(results_dir, run_id)
-    directory_fd = _open_quality_run(run_dir)
+    results_components = _safe_relative_components(
+        pipe.get("results_dir"), "pipeline results_dir"
+    )
+    results_dir = REPO.joinpath(*results_components)
+    results_fd, ancestry = _pin_results_directory(
+        repo_fd, results_components, cleanup, repo_ancestry
+    )
+    run_dir = results_dir / "runs" / run_id
+    directory_fd = _open_quality_run_at(results_fd, run_id)
     source_artifacts = {}
     artifacts = {}
     try:
@@ -800,7 +862,7 @@ def _run_quality(run_id: str) -> int:
         "source_artifacts": source_artifacts,
     }
     aggregate_dir = _publish_aggregate(
-        results_dir, run_id, summary, provenance
+        results_dir, results_fd, ancestry, run_id, summary, provenance
     )
     summary_path = aggregate_dir / "summary.json"
 
@@ -816,6 +878,19 @@ def _run_quality(run_id: str) -> int:
     print(f"SanitizerPass@1 = {sanitizer_display}")
     print(f"-> {summary_path}")
     return 0
+
+
+def _run_quality(run_id: str) -> int:
+    with ExitStack() as cleanup:
+        repo_fd = _open_pinned_directory(REPO, "repository root")
+        repo_parent_fd = _open_pinned_directory(REPO.parent, "repository parent")
+        cleanup.callback(os.close, repo_parent_fd)
+        cleanup.callback(os.close, repo_fd)
+        repo_ancestry = [(repo_parent_fd, REPO.name, repo_fd)]
+        _validate_pinned_ancestry(repo_ancestry)
+        return _run_quality_with_repo(
+            run_id, repo_fd, cleanup, repo_ancestry
+        )
 
 
 def main(argv: list[str] | None = None) -> int:

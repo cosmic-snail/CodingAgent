@@ -162,6 +162,111 @@ class LoadQualityResultsTests(unittest.TestCase):
 
 
 class QualityModeTests(unittest.TestCase):
+    def test_repository_root_swap_after_pin_is_detected_before_success(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            root = parent / "repo"
+            pinned_root = parent / "pinned-repo"
+            _make_quality_repo(root)
+            original_open = os.open
+            swapped = False
+
+            def swapping_open(path, flags, *args, **kwargs):
+                nonlocal swapped
+                descriptor = original_open(path, flags, *args, **kwargs)
+                if (
+                    not swapped
+                    and kwargs.get("dir_fd") is None
+                    and Path(path) == root
+                    and flags & getattr(os, "O_DIRECTORY", 0)
+                ):
+                    root.rename(pinned_root)
+                    _make_quality_repo(root)
+                    swapped = True
+                return descriptor
+
+            with patch.object(evaluate.os, "open", swapping_open):
+                code, _, stderr = _run_main(
+                    root, ["--quality-run-id", "quality_run"]
+                )
+
+            self.assertTrue(swapped)
+            self.assertNotEqual(code, 0)
+            self.assertRegex(stderr, "repository|ancestry|changed")
+            self.assertFalse(
+                (root / "results" / "aggregates" / "quality_run").exists()
+            )
+
+    def test_results_ancestor_swap_after_repo_pin_cannot_redirect_publication(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            _make_quality_repo(root)
+            original_results = root / "results"
+            pinned_results = root / "pinned-results"
+            outside = root / "outside-results"
+            (outside / "aggregates").mkdir(parents=True)
+            original_open = os.open
+            swapped = False
+
+            def swapping_open(path, flags, *args, **kwargs):
+                nonlocal swapped
+                descriptor = original_open(path, flags, *args, **kwargs)
+                if (
+                    not swapped
+                    and kwargs.get("dir_fd") is None
+                    and Path(path) == root
+                    and flags & getattr(os, "O_DIRECTORY", 0)
+                ):
+                    original_results.rename(pinned_results)
+                    original_results.symlink_to(outside, target_is_directory=True)
+                    swapped = True
+                return descriptor
+
+            with patch.object(evaluate.os, "open", swapping_open):
+                code, _, stderr = _run_main(
+                    root, ["--quality-run-id", "quality_run"]
+                )
+
+            self.assertTrue(swapped, "repository root was never pinned")
+            self.assertNotEqual(code, 0)
+            self.assertRegex(stderr, "results_dir|ancestor|symlink|changed")
+            self.assertFalse((outside / "aggregates" / "quality_run").exists())
+
+    def test_rejects_absolute_or_unsafe_results_dir(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            run_dir = _make_quality_repo(root)
+            config_path = root / "configs" / "qwen25coder7b.yaml"
+            metadata_path = run_dir / "metadata.json"
+
+            for configured in (
+                str(root / "results"),
+                "results/../results",
+                "results//nested",
+                ".",
+                "",
+            ):
+                with self.subTest(results_dir=configured):
+                    config_path.write_text(
+                        "pipeline:\n"
+                        "  tasks_file: data/tasks.jsonl\n"
+                        "  generated_dir: generated\n"
+                        f"  results_dir: {json.dumps(configured)}\n",
+                        encoding="utf-8",
+                    )
+                    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+                    metadata["config"]["sha256"] = hashlib.sha256(
+                        config_path.read_bytes()
+                    ).hexdigest()
+                    _write_json(metadata_path, metadata)
+
+                    code, _, stderr = _run_main(
+                        root, ["--quality-run-id", "quality_run"]
+                    )
+
+                    self.assertNotEqual(code, 0)
+                    self.assertRegex(stderr, "results_dir.*relative safe path")
+
     def test_dual_timeout_preserves_per_channel_finding_multiplicity(self):
         row = {
             "task_id": "timed_out",
@@ -809,8 +914,8 @@ class QualityModeTests(unittest.TestCase):
                 descriptor = original_open(path, flags, *args, **kwargs)
                 if (
                     not swapped
-                    and kwargs.get("dir_fd") is None
-                    and Path(path) == aggregate_root
+                    and kwargs.get("dir_fd") is not None
+                    and path == "aggregates"
                     and flags & getattr(os, "O_DIRECTORY", 0)
                 ):
                     aggregate_root.rename(pinned_original)
