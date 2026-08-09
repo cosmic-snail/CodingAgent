@@ -386,6 +386,17 @@ def _stable_runtime_result(
     }
 
 
+def _sanitizer_compile_failure_result(compile_result: dict) -> dict:
+    timed_out = compile_result["verdict"] == "timeout"
+    return _stable_runtime_result(
+        "sanitizer_compile_timeout" if timed_out else "sanitizer_compile_error",
+        returncode=compile_result["returncode"],
+        finding_reason="compile_timeout" if timed_out else "compile_error",
+        stderr=compile_result["diagnostics"],
+        stderr_truncated=compile_result["diagnostics_truncated"],
+    )
+
+
 def probe_sanitizer(
     compiler: str,
     flags: list[str],
@@ -405,13 +416,7 @@ def probe_sanitizer(
                 Path(directory) / "sanitizer_probe", timeout_s, runtime_env
             )
         else:
-            run_result = _stable_runtime_result(
-                "sanitizer_compile_error",
-                returncode=compile_result["returncode"],
-                finding_reason="compile_error",
-                stderr=compile_result["diagnostics"],
-                stderr_truncated=compile_result["diagnostics_truncated"],
-            )
+            run_result = _sanitizer_compile_failure_result(compile_result)
     supported = bool(
         compile_result["compile_success"] and run_result["verdict"] == "pass"
     )
@@ -528,13 +533,7 @@ def assess_task(
                 task_dir / "sanitizer_bin", timeout_s, runtime_env
             )
         else:
-            sanitizer_run = _stable_runtime_result(
-                "sanitizer_compile_error",
-                returncode=sanitizer_compile["returncode"],
-                stderr=sanitizer_compile["diagnostics"],
-                finding_reason="compile_error",
-                stderr_truncated=sanitizer_compile["diagnostics_truncated"],
-            )
+            sanitizer_run = _sanitizer_compile_failure_result(sanitizer_compile)
 
     if source_path is None:
         source_sha256_after = source_sha256

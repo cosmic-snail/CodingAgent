@@ -483,6 +483,52 @@ class AssessTaskTests(unittest.TestCase):
             "stderr_truncated": sanitizer_compile["diagnostics_truncated"],
         })
 
+    def test_sanitizer_compile_timeout_propagates_through_assessment(self):
+        strict_pass = {
+            "compile_success": True,
+            "returncode": 0,
+            "warning_free": True,
+            "diagnostics": "",
+            "diagnostics_truncated": False,
+            "verdict": "pass",
+        }
+        compile_timeout = {
+            "compile_success": False,
+            "returncode": None,
+            "warning_free": False,
+            "diagnostics": "compiler timed out",
+            "diagnostics_truncated": False,
+            "verdict": "timeout",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            with (
+                patch("quality_c.compile_object", return_value=strict_pass),
+                patch("quality_c.compile_source", return_value=compile_timeout),
+            ):
+                result = assess_task(
+                    self.sample_task(),
+                    "int answer(void) { return 42; }\n",
+                    Path(directory) / "sample",
+                    compiler(),
+                    STRICT_FLAGS,
+                    SANITIZER_FLAGS,
+                    True,
+                    2,
+                    RUNTIME_ENV,
+                )
+
+        self.assertEqual(result["strict_verdict"], "pass")
+        self.assertEqual(result["sanitizer_verdict"], "sanitizer_compile_timeout")
+        self.assertEqual(result["verdict"], "sanitizer_compile_timeout")
+        self.assertEqual(result["findings"], ["sanitizer_compile_timeout"])
+        self.assertEqual(
+            result["sanitizer"]["run"]["verdict"],
+            "sanitizer_compile_timeout",
+        )
+        self.assertEqual(
+            result["sanitizer"]["run"]["finding_reason"], "compile_timeout"
+        )
+
     def test_strict_warning_measurement_excludes_warning_producing_harness(self):
         task = {
             "id": "array",
@@ -611,6 +657,25 @@ class ProbeTests(unittest.TestCase):
                 compiler(), SANITIZER_FLAGS, {}, timeout_s=5
             )["supported"],
         )
+
+    def test_structured_probe_preserves_compile_timeout(self):
+        compile_timeout = {
+            "compile_success": False,
+            "returncode": None,
+            "warning_free": False,
+            "diagnostics": "compiler timed out",
+            "diagnostics_truncated": False,
+            "verdict": "timeout",
+        }
+        with patch("quality_c.compile_source", return_value=compile_timeout):
+            result = quality_c.probe_sanitizer(
+                compiler(), SANITIZER_FLAGS, RUNTIME_ENV, timeout_s=2
+            )
+
+        self.assertFalse(result["supported"])
+        self.assertEqual(result["verdict"], "sanitizer_compile_timeout")
+        self.assertEqual(result["run"]["verdict"], "sanitizer_compile_timeout")
+        self.assertEqual(result["run"]["finding_reason"], "compile_timeout")
 
 
 class CliTests(unittest.TestCase):
@@ -856,6 +921,70 @@ quality:
             )
             self.assertEqual(status["status"], "failed")
             self.assertIn("task exploded", status["error"])
+
+    def test_cli_summary_preserves_sanitizer_compile_timeout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config_path = self.write_fixture(root)
+            code_path = root / "generated" / "missing" / "code.c"
+            code_path.parent.mkdir(parents=True)
+            code_path.write_text(
+                "int answer(void) { return 42; }\n", encoding="utf-8"
+            )
+            strict_pass = {
+                "compile_success": True,
+                "returncode": 0,
+                "warning_free": True,
+                "diagnostics": "",
+                "diagnostics_truncated": False,
+                "verdict": "pass",
+            }
+            compile_timeout = {
+                "compile_success": False,
+                "returncode": None,
+                "warning_free": False,
+                "diagnostics": "compiler timed out",
+                "diagnostics_truncated": False,
+                "verdict": "timeout",
+            }
+            with (
+                patch("quality_c.REPO", root),
+                patch(
+                    "quality_c.probe_sanitizer",
+                    return_value={
+                        "supported": True,
+                        "verdict": "supported",
+                        "compile": {},
+                        "run": {},
+                        "execution_protections": {},
+                    },
+                ),
+                patch(
+                    "quality_c.collect_run_metadata",
+                    return_value={"run_id": "timeout-summary"},
+                ),
+                patch("quality_c.compile_object", return_value=strict_pass),
+                patch("quality_c.compile_source", return_value=compile_timeout),
+            ):
+                exit_code = main([
+                    "--config", str(config_path), "--run-id", "timeout-summary"
+                ])
+
+            summary = json.loads(
+                (
+                    root
+                    / "results"
+                    / "runs"
+                    / "timeout-summary"
+                    / "quality_summary.json"
+                ).read_text(encoding="utf-8")
+            )
+            row = summary["tasks"][0]
+            self.assertEqual(exit_code, 0)
+            self.assertEqual(row["strict_verdict"], "pass")
+            self.assertEqual(row["sanitizer_verdict"], "sanitizer_compile_timeout")
+            self.assertEqual(row["verdict"], "sanitizer_compile_timeout")
+            self.assertEqual(row["findings"], ["sanitizer_compile_timeout"])
 
 
 if __name__ == "__main__":
