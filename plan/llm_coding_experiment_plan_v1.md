@@ -18,7 +18,7 @@
 | 版本 | 范围 | 退出标准 |
 |---|---|---|
 | v0.1（完成） | 12 个通用 C 任务及完整 pipeline。 | 12/12 编译通过、12/12 功能通过、73/73 测试通过。 |
-| v0.1.1 | evaluator 单元测试、任务契约、严格告警、ASan/UBSan、运行元数据。 | 基线结果不变；不安全 fixture 能被检出；结果可追溯。 |
+| v0.1.1（完成） | evaluator 单元测试、任务契约、严格告警、ASan/UBSan、运行元数据。 | 基线结果不变；不安全 fixture 能被检出；结果可追溯。 |
 | v0.2 | trace schema、scan harness、3 个工业控制试点。 | 状态隔离；可按 scan 比较；互锁、N-1 和 reset 边界可测试。 |
 | v0.3 | 30 个 IndustrialControlBench-C 任务。 | 10 个 Basic、10 个 Industrial、10 个 Temporal-Like 任务均已验证。 |
 | v0.4 | 30 个等价 ST 任务及配对分析。 | 共享语义 ID 与 traces；后端错误单独分类。 |
@@ -38,4 +38,6 @@
 
 ## 当前工作边界
 
-当前只执行 **v0.1.1**。在其退出门槛通过后，再单独制定 v0.2 的实施计划；不在本阶段提前扩展工业任务或实现 trace harness。
+**v0.1.1 已完成。** 下一项工作是为 v0.2 单独制定实施计划，再依次实现 trace schema、scan harness 和 3 个工业控制试点；不在基础设施验证前批量扩题，也不把普通 C 代码风格优化或完整 MISRA 合规作为前置条件。
+
+v0.1.1 的质量评估器只面向固定、已审阅语料，并要求在不含敏感凭据的 disposable workspace 中运行。现有资源限制、最小环境、临时目录和进程组清理不是完整安全沙箱；filesystem/network/container isolation 留给后续独立子项目。

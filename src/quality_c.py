@@ -4,7 +4,7 @@ This module is NOT a security sandbox.  It executes generated native code only i
 a disposable, controlled workspace that contains no sensitive credentials.  The
 scratch directory, minimal environment, resource limits, and process-group cleanup
 implemented here reduce accidental impact but do not provide filesystem or network
-isolation.  Full isolation remains a documented Phase 0.5 limitation for Task 9.
+isolation.  Full isolation is deferred to a separate, independent isolation project.
 """
 from __future__ import annotations
 
@@ -153,7 +153,7 @@ def execution_protections(timeout_s: float) -> dict:
         "limitation": (
             "No filesystem or network isolation; use only the fixed reviewed corpus "
             "in a disposable workspace without sensitive credentials. Full isolation "
-            "is deferred to Phase 0.5 Task 9."
+            "is deferred to an independent isolation project."
         ),
     }
 

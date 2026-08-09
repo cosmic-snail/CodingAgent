@@ -651,6 +651,9 @@ class ProbeTests(unittest.TestCase):
         self.assertIn("compile_success", result["compile"])
         self.assertEqual(set(result["run"]), SanitizerRunTests.RESULT_KEYS)
         self.assertIn("resource_limits", result["execution_protections"])
+        limitation = result["execution_protections"]["limitation"]
+        self.assertIn("independent isolation project", limitation)
+        self.assertNotIn("Task 9", limitation)
         self.assertEqual(
             probe_sanitizer_support(compiler(), SANITIZER_FLAGS),
             quality_c.probe_sanitizer(
