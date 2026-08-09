@@ -26,3 +26,10 @@ pipeline:
   compile_flags: ["-std=c11", "-O0", "-Wall", "-Wno-unused-variable"]
   compile_timeout_seconds: 120
   test_timeout_seconds: 5
+
+quality:
+  strict_flags: ["-std=c11", "-O0", "-Wall", "-Wextra", "-Wpedantic", "-Wconversion", "-Wshadow"]
+  sanitizer_flags: ["-std=c11", "-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
+  runtime_env:
+    ASAN_OPTIONS: "detect_leaks=0:halt_on_error=1"
+    UBSAN_OPTIONS: "halt_on_error=1:print_stacktrace=1"
