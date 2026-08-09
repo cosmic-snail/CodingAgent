@@ -2,6 +2,7 @@
 import hashlib
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -792,12 +793,73 @@ class QualityModeTests(unittest.TestCase):
             self.assertRegex(stderr, "aggregate.*(symlink|escapes)")
             self.assertFalse((outside / "quality_run").exists())
 
+    def test_aggregate_root_swap_after_pin_cannot_redirect_publication(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            _make_quality_repo(root)
+            aggregate_root = root / "results" / "aggregates"
+            pinned_original = root / "results" / "pinned-aggregates"
+            outside = root / "outside-aggregates"
+            outside.mkdir()
+            original_open = os.open
+            swapped = False
+
+            def swapping_open(path, flags, *args, **kwargs):
+                nonlocal swapped
+                descriptor = original_open(path, flags, *args, **kwargs)
+                if (
+                    not swapped
+                    and kwargs.get("dir_fd") is None
+                    and Path(path) == aggregate_root
+                    and flags & getattr(os, "O_DIRECTORY", 0)
+                ):
+                    aggregate_root.rename(pinned_original)
+                    aggregate_root.symlink_to(outside, target_is_directory=True)
+                    swapped = True
+                return descriptor
+
+            with patch.object(evaluate.os, "open", swapping_open):
+                code, _, stderr = _run_main(
+                    root, ["--quality-run-id", "quality_run"]
+                )
+
+            self.assertTrue(swapped, "aggregate root was never pinned")
+            self.assertNotEqual(code, 0)
+            self.assertRegex(stderr, "aggregate root.*(changed|symlink)")
+            self.assertFalse((outside / "quality_run").exists())
+            self.assertFalse((outside / "summary.json").exists())
+
+    def test_cooperating_publisher_lock_refuses_same_run(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            _make_quality_repo(root)
+            aggregate_root = root / "results" / "aggregates"
+            aggregate_root.mkdir()
+            lock_path = aggregate_root / ".quality_run.lock"
+            lock_path.write_bytes(b"existing publisher\n")
+
+            code, _, stderr = _run_main(root, ["--quality-run-id", "quality_run"])
+
+            self.assertNotEqual(code, 0)
+            self.assertRegex(stderr, "aggregate.*(lock|progress)")
+            self.assertEqual(lock_path.read_bytes(), b"existing publisher\n")
+            self.assertFalse((aggregate_root / "quality_run").exists())
+
     def test_publication_failure_leaves_failed_staging_and_no_final_aggregate(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             _make_quality_repo(root)
+            original_rename = os.rename
 
-            with patch.object(Path, "rename", side_effect=OSError("publish failed")):
+            def fail_final_rename(source, destination, *args, **kwargs):
+                if (
+                    str(source).startswith(".quality_run.staging-")
+                    and destination == "quality_run"
+                ):
+                    raise OSError("publish failed")
+                return original_rename(source, destination, *args, **kwargs)
+
+            with patch.object(evaluate.os, "rename", fail_final_rename):
                 code, _, stderr = _run_main(
                     root, ["--quality-run-id", "quality_run"]
                 )
@@ -821,7 +883,8 @@ class QualityModeTests(unittest.TestCase):
             _make_quality_repo(root)
 
             with patch.object(
-                evaluate, "_write_json_atomic", side_effect=OSError("initial write failed")
+                evaluate, "_write_json_at_atomic",
+                side_effect=OSError("initial write failed"),
             ):
                 code, _, stderr = _run_main(
                     root, ["--quality-run-id", "quality_run"]
@@ -833,6 +896,33 @@ class QualityModeTests(unittest.TestCase):
             self.assertNotEqual(code, 0)
             self.assertIn("initial write failed", stderr)
             self.assertEqual(staging, [])
+
+    def test_staging_open_failure_cleans_directory_and_lock(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            _make_quality_repo(root)
+            original_open = os.open
+
+            def fail_staging_open(path, flags, *args, **kwargs):
+                if (
+                    str(path).startswith(".quality_run.staging-")
+                    and kwargs.get("dir_fd") is not None
+                    and flags & getattr(os, "O_DIRECTORY", 0)
+                ):
+                    raise OSError("staging open failed")
+                return original_open(path, flags, *args, **kwargs)
+
+            with patch.object(evaluate.os, "open", fail_staging_open):
+                code, _, stderr = _run_main(
+                    root, ["--quality-run-id", "quality_run"]
+                )
+
+            aggregates = root / "results" / "aggregates"
+
+            self.assertNotEqual(code, 0)
+            self.assertIn("staging open failed", stderr)
+            self.assertEqual(list(aggregates.glob(".quality_run.staging-*")), [])
+            self.assertFalse((aggregates / ".quality_run.lock").exists())
 
 
 class FunctionalPassTests(unittest.TestCase):

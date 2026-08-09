@@ -17,10 +17,8 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import stat
 import sys
-import tempfile
 import uuid
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -142,20 +140,37 @@ def _contained_run_path(results_dir: Path, run_id: str) -> Path:
     return raw_candidate
 
 
-def _write_json_atomic(path: Path, value: dict) -> None:
-    serialized = json.dumps(value, ensure_ascii=False, indent=2) + "\n"
-    descriptor, temporary_name = tempfile.mkstemp(
-        prefix=f".{path.name}.", dir=path.parent
-    )
-    temporary_path = Path(temporary_name)
+def _write_json_at_exclusive(directory_fd: int, name: str, value: dict) -> None:
+    data = (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    descriptor = os.open(name, flags, 0o600, dir_fd=directory_fd)
     try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as output:
-            output.write(serialized)
-            output.flush()
-            os.fsync(output.fileno())
-        os.replace(temporary_path, path)
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise ValueError(f"aggregate artifact must be a regular file: {name}")
+        offset = 0
+        while offset < len(data):
+            offset += os.write(descriptor, data[offset:])
+        os.fsync(descriptor)
     finally:
-        temporary_path.unlink(missing_ok=True)
+        os.close(descriptor)
+
+
+def _write_json_at_atomic(directory_fd: int, name: str, value: dict) -> None:
+    temporary_name = f".{name}.{uuid.uuid4().hex}.tmp"
+    try:
+        _write_json_at_exclusive(directory_fd, temporary_name, value)
+        os.rename(
+            temporary_name,
+            name,
+            src_dir_fd=directory_fd,
+            dst_dir_fd=directory_fd,
+        )
+        os.fsync(directory_fd)
+    finally:
+        try:
+            os.unlink(temporary_name, dir_fd=directory_fd)
+        except FileNotFoundError:
+            pass
 
 
 def _open_quality_run(run_dir: Path) -> int:
@@ -538,6 +553,44 @@ def _require_quality_coverage(tasks: list[dict], quality_by_task: dict) -> None:
         raise ValueError(f"quality coverage mismatch ({'; '.join(details)})")
 
 
+def _entry_exists_at(directory_fd: int, name: str) -> bool:
+    try:
+        os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _aggregate_root_matches(path: Path, pinned_stat: os.stat_result) -> bool:
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        descriptor = os.open(path, flags)
+    except OSError:
+        return False
+    try:
+        current_stat = os.fstat(descriptor)
+        return (
+            current_stat.st_dev == pinned_stat.st_dev
+            and current_stat.st_ino == pinned_stat.st_ino
+        )
+    finally:
+        os.close(descriptor)
+
+
+def _clean_staging_at(
+    root_fd: int, staging_fd: int, staging_name: str
+) -> None:
+    try:
+        for name in os.listdir(staging_fd):
+            os.unlink(name, dir_fd=staging_fd)
+        os.fsync(staging_fd)
+    finally:
+        try:
+            os.rmdir(staging_name, dir_fd=root_fd)
+        except FileNotFoundError:
+            pass
+
+
 def _publish_aggregate(
     results_dir: Path, run_id: str, summary: dict, provenance: dict
 ) -> Path:
@@ -551,35 +604,98 @@ def _publish_aggregate(
         resolved_aggregates.relative_to(resolved_results)
     except ValueError as exc:
         raise ValueError("aggregate root escapes configured results directory") from exc
-    final_dir = aggregates_dir / validate_run_id(run_id)
-    if os.path.lexists(final_dir):
-        raise FileExistsError(f"aggregate already exists: {final_dir}")
-    staging_dir = aggregates_dir / f".{run_id}.staging-{uuid.uuid4().hex}"
-    staging_dir.mkdir(exist_ok=False)
+    validated_run_id = validate_run_id(run_id)
+    root_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     try:
-        _write_json_atomic(
-            staging_dir / "status.json",
-            {"run_id": run_id, "status": "running"},
-        )
-        _write_json_atomic(staging_dir / "summary.json", summary)
-        _write_json_atomic(staging_dir / "provenance.json", provenance)
-        _write_json_atomic(
-            staging_dir / "status.json",
-            {"run_id": run_id, "status": "complete", "tasks": summary["total_tasks"]},
-        )
-        if os.path.lexists(final_dir):
-            raise FileExistsError(f"aggregate already exists: {final_dir}")
-        staging_dir.rename(final_dir)
-    except Exception as exc:
+        root_fd = os.open(aggregates_dir, root_flags)
+    except OSError as exc:
+        raise OSError(
+            f"cannot pin aggregate root without following symlinks: {aggregates_dir}: {exc}"
+        ) from exc
+    pinned_stat = os.fstat(root_fd)
+    lock_name = f".{validated_run_id}.lock"
+    lock_fd = None
+    staging_fd = None
+    staging_name = None
+    published = False
+    try:
+        lock_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
         try:
-            _write_json_atomic(
-                staging_dir / "status.json",
-                {"run_id": run_id, "status": "failed", "error": str(exc)[:1000]},
+            lock_fd = os.open(lock_name, lock_flags, 0o600, dir_fd=root_fd)
+        except FileExistsError as exc:
+            raise FileExistsError(
+                f"aggregate publication lock already exists; run may be in progress: {lock_name}"
+            ) from exc
+        os.fsync(lock_fd)
+        if _entry_exists_at(root_fd, validated_run_id):
+            raise FileExistsError(
+                f"aggregate already exists: {aggregates_dir / validated_run_id}"
             )
+
+        staging_name = f".{validated_run_id}.staging-{uuid.uuid4().hex}"
+        os.mkdir(staging_name, mode=0o700, dir_fd=root_fd)
+        try:
+            staging_fd = os.open(staging_name, root_flags, dir_fd=root_fd)
         except Exception:
-            shutil.rmtree(staging_dir, ignore_errors=True)
-        raise
-    return final_dir
+            os.rmdir(staging_name, dir_fd=root_fd)
+            raise
+        try:
+            _write_json_at_atomic(
+                staging_fd,
+                "status.json",
+                {"run_id": run_id, "status": "running"},
+            )
+            _write_json_at_atomic(staging_fd, "summary.json", summary)
+            _write_json_at_atomic(staging_fd, "provenance.json", provenance)
+            _write_json_at_atomic(
+                staging_fd,
+                "status.json",
+                {
+                    "run_id": run_id,
+                    "status": "complete",
+                    "tasks": summary["total_tasks"],
+                },
+            )
+            if _entry_exists_at(root_fd, validated_run_id):
+                raise FileExistsError(
+                    f"aggregate already exists: {aggregates_dir / validated_run_id}"
+                )
+            os.rename(
+                staging_name,
+                validated_run_id,
+                src_dir_fd=root_fd,
+                dst_dir_fd=root_fd,
+            )
+            published = True
+            os.fsync(root_fd)
+            if not _aggregate_root_matches(aggregates_dir, pinned_stat):
+                raise RuntimeError(
+                    "aggregate root changed after it was pinned; refusing to report success"
+                )
+        except Exception as exc:
+            try:
+                _write_json_at_atomic(
+                    staging_fd,
+                    "status.json",
+                    {"run_id": run_id, "status": "failed", "error": str(exc)[:1000]},
+                )
+            except Exception:
+                if not published:
+                    _clean_staging_at(root_fd, staging_fd, staging_name)
+            raise
+    finally:
+        if staging_fd is not None:
+            os.close(staging_fd)
+        if lock_fd is not None:
+            os.close(lock_fd)
+            try:
+                os.unlink(lock_name, dir_fd=root_fd)
+                os.fsync(root_fd)
+            except FileNotFoundError:
+                pass
+        os.close(root_fd)
+
+    return aggregates_dir / validated_run_id
 
 
 def _run_baseline() -> int:
