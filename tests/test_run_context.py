@@ -4,7 +4,7 @@ import json
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 
@@ -27,6 +27,11 @@ class RunContextTests(unittest.TestCase):
     def test_make_run_id_rejects_naive_datetimes(self):
         with self.assertRaisesRegex(ValueError, "timezone-aware"):
             make_run_id(datetime(2026, 8, 9, 7, 5, 4))
+
+    def test_make_run_id_converts_non_utc_datetimes(self):
+        eastern = timezone(timedelta(hours=8))
+        now = datetime(2026, 8, 9, 15, 5, 4, tzinfo=eastern)
+        self.assertEqual(make_run_id(now), "20260809T070504Z")
 
     def test_file_sha256_hashes_file_contents(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -57,12 +62,35 @@ class RunContextTests(unittest.TestCase):
 
             self.assertEqual(metadata["run_id"], "run-1")
             self.assertTrue(metadata["created_at_utc"].endswith("Z"))
-            self.assertEqual(metadata["config"]["path"], str(config_path))
+            self.assertEqual(metadata["config"]["path"], str(config_path.resolve()))
             self.assertEqual(metadata["config"]["sha256"], hashlib.sha256(b"model: test\n").hexdigest())
-            self.assertEqual(metadata["tasks"]["path"], str(tasks_path))
-            self.assertTrue(metadata["git_commit"])
+            self.assertEqual(metadata["tasks"]["path"], str(tasks_path.resolve()))
+            self.assertEqual(metadata["config_path"], str(config_path.resolve()))
+            self.assertEqual(metadata["config_path_resolved"], str(config_path.resolve()))
+            self.assertEqual(metadata["tasks_path"], str(tasks_path.resolve()))
+            self.assertEqual(metadata["tasks_path_resolved"], str(tasks_path.resolve()))
+            expected_commit = __import__("subprocess").check_output(
+                ["git", "-C", str(REPO), "rev-parse", "HEAD"], text=True
+            ).strip()
+            expected_status = __import__("subprocess").check_output(
+                ["git", "-C", str(REPO), "status", "--porcelain=v1", "--untracked-files=all"],
+                text=True,
+            ).strip()
+            self.assertEqual(metadata["git_commit"], expected_commit)
+            self.assertEqual(metadata["git_status_porcelain"], expected_status)
+            self.assertEqual(metadata["git_dirty"], bool(expected_status))
             self.assertTrue(metadata["compiler"]["path"])
             self.assertTrue(metadata["compiler"]["version"])
+            self.assertEqual(metadata["compiler_command"], "cc")
+            self.assertEqual(metadata["compiler"]["path"], metadata["compiler_located_path"])
+            self.assertEqual(metadata["compiler"]["version"], metadata["compiler_version_first_line"])
+            self.assertTrue(Path(metadata["compiler_resolved_path"]).is_file())
+            self.assertEqual(
+                metadata["compiler_sha256"],
+                file_sha256(Path(metadata["compiler_resolved_path"])),
+            )
+            self.assertTrue(metadata["compiler_version_output"])
+            self.assertTrue(metadata["compiler_target"])
             self.assertEqual(metadata["baseline_flags"], ["-O0"])
             self.assertEqual(metadata["strict_flags"], ["-Wall"])
             self.assertEqual(metadata["sanitizer_flags"], ["-fsanitize=address"])
@@ -79,6 +107,46 @@ class RunContextTests(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 write_run_metadata(run_dir, {"run_id": "changed"})
             self.assertEqual(json.loads(output.read_text(encoding="utf-8")), metadata)
+
+    def test_collect_run_metadata_uses_repo_relative_paths_and_defensive_flag_copies(self):
+        baseline = ["-O0"]
+        strict = ["-Wall"]
+        sanitizer = ["-fsanitize=address"]
+        config_path = REPO / "configs" / "qwen25coder7b.yaml"
+        tasks_path = REPO / "data" / "general_c" / "tasks.jsonl"
+        metadata = collect_run_metadata(
+            "run-2", config_path, tasks_path, "cc", baseline, strict, sanitizer
+        )
+        baseline.append("-g")
+        strict.append("-Wextra")
+        sanitizer.append("-fsanitize=undefined")
+
+        self.assertEqual(metadata["config_path"], "configs/qwen25coder7b.yaml")
+        self.assertEqual(metadata["tasks_path"], "data/general_c/tasks.jsonl")
+        self.assertEqual(metadata["config_path_resolved"], str(config_path.resolve()))
+        self.assertEqual(metadata["tasks_path_resolved"], str(tasks_path.resolve()))
+        self.assertEqual(
+            metadata["config"]["sha256"],
+            hashlib.sha256(config_path.read_bytes()).hexdigest(),
+        )
+        self.assertEqual(
+            metadata["tasks"]["sha256"],
+            hashlib.sha256(tasks_path.read_bytes()).hexdigest(),
+        )
+        self.assertEqual(metadata["baseline_flags"], ["-O0"])
+        self.assertEqual(metadata["strict_flags"], ["-Wall"])
+        self.assertEqual(metadata["sanitizer_flags"], ["-fsanitize=address"])
+
+    def test_write_run_metadata_serialization_failure_leaves_no_residue_and_can_retry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run_dir = Path(directory) / "run-1"
+            with self.assertRaises(TypeError):
+                write_run_metadata(run_dir, {"bad": {"not-json"}})
+            self.assertFalse((run_dir / "metadata.json").exists())
+            self.assertEqual(list(run_dir.glob(".metadata.json.*")), [])
+
+            output = write_run_metadata(run_dir, {"run_id": "retry"})
+            self.assertEqual(json.loads(output.read_text(encoding="utf-8")), {"run_id": "retry"})
 
 
 if __name__ == "__main__":
