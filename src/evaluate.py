@@ -8,29 +8,38 @@ Metrics (plan §4.4):
 Also records error taxonomy per task:
   compile_error / runtime_error / timeout / wrong_answer / unexpected_output / pass
 
-Output: results/results.csv, results/summary.json
+Default output: results/results.csv, results/summary.json
+Quality aggregation output: results/aggregates/<run_id>/
 """
 import argparse
 import csv
+import hashlib
 import json
 import os
 import re
+import shutil
+import stat
 import sys
 import tempfile
+import uuid
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from run_context import file_sha256
+import yaml
+
+from run_context import command_output
+from task_schema import validate_tasks
 from utils import REPO, load_pipeline_config, load_tasks, tasks_file_from
 
 ERROR_ORDER = ["compile_error", "runtime_error", "timeout", "wrong_answer", "unexpected_output", "pass"]
 SAFE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*\Z")
+CODE_REPO = Path(__file__).resolve().parent.parent
 
 
 def load_quality_results(path: Path) -> dict:
     """Load a quality summary and return its rows keyed by safe task ID."""
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload = json.loads(path.read_bytes())
     except json.JSONDecodeError as exc:
         raise ValueError(f"invalid quality summary JSON in {path}: {exc.msg}") from exc
     return _quality_results_from_payload(payload)
@@ -70,16 +79,45 @@ def validate_run_id(run_id: str) -> str:
     return run_id
 
 
-def _read_json_object(path: Path, label: str) -> dict:
-    if not path.is_file():
-        raise FileNotFoundError(f"required {label} is missing: {path}")
+def _parse_json_object(data: bytes, label: str) -> dict:
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload = json.loads(data)
     except json.JSONDecodeError as exc:
-        raise ValueError(f"invalid JSON in {label} {path}: {exc.msg}") from exc
+        raise ValueError(f"invalid JSON in {label}: {exc.msg}") from exc
     if not isinstance(payload, dict):
         raise ValueError(f"{label} payload must be an object")
     return payload
+
+
+def _parse_pipeline_config(data: bytes, path: Path) -> dict:
+    try:
+        config = yaml.safe_load(data)
+    except yaml.YAMLError as exc:
+        raise ValueError(f"invalid YAML in {path}: {exc}") from exc
+    if not isinstance(config, dict) or not isinstance(config.get("pipeline"), dict):
+        raise ValueError(f"config {path} must contain a pipeline object")
+    return config["pipeline"]
+
+
+def _parse_tasks(data: bytes, path: Path) -> list[dict]:
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"tasks file is not UTF-8: {path}") from exc
+    tasks = []
+    locations = []
+    for line_number, line in enumerate(text.splitlines(), start=1):
+        if not line.strip():
+            continue
+        try:
+            tasks.append(json.loads(line))
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                f"invalid JSON in {path} at line {line_number}: {exc.msg}"
+            ) from exc
+        locations.append(f"{path}:{line_number}")
+    validate_tasks(tasks, source_locations=locations)
+    return tasks
 
 
 def _require_matching_run_id(payload: dict, requested_run_id: str, label: str) -> None:
@@ -93,19 +131,18 @@ def _require_matching_run_id(payload: dict, requested_run_id: str, label: str) -
 
 def _contained_run_path(results_dir: Path, run_id: str) -> Path:
     runs_dir = (results_dir / "runs").resolve()
-    candidate = (runs_dir / validate_run_id(run_id)).resolve()
+    raw_candidate = runs_dir / validate_run_id(run_id)
+    candidate = raw_candidate.resolve()
     try:
         candidate.relative_to(runs_dir)
     except ValueError as exc:
         raise ValueError("run directory escapes configured results/runs") from exc
-    if not candidate.is_dir():
-        raise FileNotFoundError(f"completed quality run does not exist: {candidate}")
-    return candidate
+    if raw_candidate.is_symlink():
+        raise ValueError(f"quality run directory must not be a symlink: {raw_candidate}")
+    return raw_candidate
 
 
-def _write_json_exclusive(path: Path, value: dict) -> None:
-    if path.exists():
-        raise FileExistsError(f"summary already exists: {path}")
+def _write_json_atomic(path: Path, value: dict) -> None:
     serialized = json.dumps(value, ensure_ascii=False, indent=2) + "\n"
     descriptor, temporary_name = tempfile.mkstemp(
         prefix=f".{path.name}.", dir=path.parent
@@ -116,12 +153,50 @@ def _write_json_exclusive(path: Path, value: dict) -> None:
             output.write(serialized)
             output.flush()
             os.fsync(output.fileno())
-        try:
-            os.link(temporary_path, path)
-        except FileExistsError as exc:
-            raise FileExistsError(f"summary already exists: {path}") from exc
+        os.replace(temporary_path, path)
     finally:
         temporary_path.unlink(missing_ok=True)
+
+
+def _open_quality_run(run_dir: Path) -> int:
+    if not hasattr(os, "O_NOFOLLOW"):
+        raise RuntimeError("O_NOFOLLOW is required to pin quality run artifacts")
+    flags = os.O_RDONLY | os.O_NOFOLLOW
+    if hasattr(os, "O_DIRECTORY"):
+        flags |= os.O_DIRECTORY
+    try:
+        descriptor = os.open(run_dir, flags)
+    except OSError as exc:
+        raise OSError(
+            f"cannot open quality run directory without following symlinks: {run_dir}: {exc}"
+        ) from exc
+    if not stat.S_ISDIR(os.fstat(descriptor).st_mode):
+        os.close(descriptor)
+        raise ValueError(f"quality run path is not a directory: {run_dir}")
+    return descriptor
+
+
+def _read_run_artifact(directory_fd: int, name: str) -> tuple[dict, str]:
+    flags = os.O_RDONLY | os.O_NOFOLLOW
+    try:
+        descriptor = os.open(name, flags, dir_fd=directory_fd)
+    except OSError as exc:
+        raise OSError(
+            f"required {name} must be a regular non-symlink run artifact: {exc}"
+        ) from exc
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise ValueError(f"required {name} must be a regular non-symlink run artifact")
+        chunks = []
+        while True:
+            chunk = os.read(descriptor, 1024 * 1024)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        data = b"".join(chunks)
+    finally:
+        os.close(descriptor)
+    return _parse_json_object(data, name), hashlib.sha256(data).hexdigest()
 
 
 def is_functional_pass(verdict: str, passed: int, total: int) -> bool:
@@ -129,7 +204,11 @@ def is_functional_pass(verdict: str, passed: int, total: int) -> bool:
     return verdict == "pass" and passed == total
 
 
-def summarize_rows(rows: list[dict], quality_by_task: dict | None = None) -> dict:
+def summarize_rows(
+    rows: list[dict],
+    quality_by_task: dict | None = None,
+    sanitizer_available: bool = True,
+) -> dict:
     """Aggregate benchmark metrics from evaluated task rows."""
     if quality_by_task is not None:
         expected_ids = []
@@ -197,9 +276,13 @@ def summarize_rows(rows: list[dict], quality_by_task: dict | None = None) -> dic
             "WarningFree@1": round(
                 sum(quality_by_task[task_id]["warning_free"] for task_id in expected_ids) / quality_tasks, 4
             ) if quality_tasks else 0,
+            "sanitizer_available": sanitizer_available,
+            "sanitizer_tasks": quality_tasks if sanitizer_available else 0,
             "SanitizerPass@1": round(
                 sum(quality_by_task[task_id]["sanitizer_pass"] for task_id in expected_ids) / quality_tasks, 4
-            ) if quality_tasks else 0,
+            ) if sanitizer_available and quality_tasks else (
+                0 if sanitizer_available else None
+            ),
         })
     return summary
 
@@ -251,6 +334,235 @@ def _collect_rows(pipe: dict, tasks: list[dict], repo: Path) -> list[dict]:
     return rows
 
 
+def _display_path(path: Path, repo: Path) -> str:
+    resolved = path.resolve()
+    try:
+        return str(resolved.relative_to(repo.resolve()))
+    except ValueError:
+        return str(resolved)
+
+
+def _read_baseline_json(
+    path: Path, label: str, repo: Path, manifest: list[dict]
+) -> dict | None:
+    recorded_path = _display_path(path, repo)
+    try:
+        data = path.read_bytes()
+    except FileNotFoundError:
+        manifest.append({"path": recorded_path, "sha256": None})
+        return None
+    manifest.append({
+        "path": recorded_path,
+        "sha256": hashlib.sha256(data).hexdigest(),
+    })
+    return _parse_json_object(data, label)
+
+
+def _collect_rows_pinned(
+    pipe: dict, tasks: list[dict], repo: Path
+) -> tuple[list[dict], list[dict]]:
+    gen_dir = repo / pipe["generated_dir"]
+    results_dir = repo / pipe["results_dir"]
+    rows = []
+    manifest = []
+    for task in tasks:
+        tid = task["id"]
+        compile_path = gen_dir / tid / "compile.json"
+        compile_info = _read_baseline_json(
+            compile_path, f"compile result for {tid}", repo, manifest
+        )
+        if compile_info is None:
+            rows.append({
+                "id": tid, "category": task.get("category", ""),
+                "compile": "0", "functional": "0", "test_pass_rate": "0.0",
+                "error_type": "no_generation", "note": "", "passed": 0, "total": 0,
+            })
+            continue
+        if not compile_info.get("compile_success", False):
+            note = compile_info.get("error", "").splitlines()
+            rows.append({
+                "id": tid, "category": task.get("category", ""),
+                "compile": "0", "functional": "0", "test_pass_rate": "0.0",
+                "error_type": "compile_error", "note": (note[-1] if note else "")[:200],
+                "passed": 0, "total": 0,
+            })
+            continue
+
+        result_path = results_dir / f"{tid}.json"
+        result = _read_baseline_json(
+            result_path, f"functional result for {tid}", repo, manifest
+        ) or {}
+        verdict = result.get("verdict", "runtime_error")
+        passed = result.get("passed", 0)
+        total = result.get("total", len(task["tests"]))
+        if type(passed) is not int or type(total) is not int:
+            raise ValueError(f"baseline result for {tid}: passed and total must be integers")
+        if total != len(task["tests"]):
+            raise ValueError(
+                f"baseline result for {tid}: total test count must equal configured "
+                f"test count {len(task['tests'])}; found {total}"
+            )
+        if passed < 0 or passed > total:
+            raise ValueError(
+                f"baseline result for {tid}: passed must satisfy 0 <= passed <= total"
+            )
+        error_type = verdict if verdict in ERROR_ORDER else "runtime_error"
+        rows.append({
+            "id": tid, "category": task.get("category", ""), "compile": "1",
+            "functional": "1" if is_functional_pass(verdict, passed, total) else "0",
+            "test_pass_rate": f"{passed / total:.2f}" if total else "0.0",
+            "error_type": error_type,
+            "note": (result.get("stderr", "").splitlines() or [""])[-1][:200],
+            "passed": passed, "total": total,
+        })
+    return rows, manifest
+
+
+def _require_metadata_hash(
+    metadata: dict, field: str, current_hash: str
+) -> None:
+    recorded = metadata.get(field)
+    if not isinstance(recorded, dict):
+        raise ValueError(f"metadata.json {field} must be an object with a sha256 field")
+    recorded_hash = recorded.get("sha256")
+    if recorded_hash != current_hash:
+        raise ValueError(
+            f"metadata {field} hash does not match current configured {field} file "
+            f"(recorded {recorded_hash!r}, current {current_hash})"
+        )
+
+
+def _validate_sanitizer_metadata(metadata: dict) -> bool:
+    sanitizer_supported = metadata.get("sanitizer_supported")
+    probe = metadata.get("sanitizer_probe")
+    if type(sanitizer_supported) is not bool or not isinstance(probe, dict):
+        raise ValueError(
+            "metadata sanitizer_supported must be bool and sanitizer_probe must be an object"
+        )
+    probe_supported = probe.get("supported")
+    probe_verdict = probe.get("verdict")
+    if type(probe_supported) is not bool:
+        raise ValueError("metadata sanitizer probe supported must be bool")
+    if sanitizer_supported != probe_supported:
+        raise ValueError("metadata sanitizer_supported and sanitizer probe must agree")
+    if not isinstance(probe_verdict, str) or not probe_verdict:
+        raise ValueError("metadata sanitizer probe verdict must be a nonempty string")
+    if sanitizer_supported and probe_verdict != "supported":
+        raise ValueError("supported sanitizer probe verdict must be supported")
+    if not sanitizer_supported and probe_verdict in ("supported", "pass"):
+        raise ValueError(
+            "unsupported sanitizer probe verdict must explicitly describe failure"
+        )
+    return sanitizer_supported
+
+
+def _validate_quality_rows(
+    quality_by_task: dict, sanitizer_available: bool
+) -> None:
+    for task_id, row in quality_by_task.items():
+        warning_free = row.get("warning_free")
+        sanitizer_pass = row.get("sanitizer_pass")
+        if type(warning_free) is not bool:
+            raise ValueError(f"quality data for {task_id}: warning_free must be bool")
+        if type(sanitizer_pass) is not bool:
+            raise ValueError(f"quality data for {task_id}: sanitizer_pass must be bool")
+        strict_verdict = row.get("strict_verdict")
+        sanitizer_verdict = row.get("sanitizer_verdict")
+        verdict = row.get("verdict")
+        findings = row.get("findings")
+        for field, value in (
+            ("strict_verdict", strict_verdict),
+            ("sanitizer_verdict", sanitizer_verdict),
+            ("verdict", verdict),
+        ):
+            if not isinstance(value, str) or not value:
+                raise ValueError(f"quality data for {task_id}: {field} must be nonempty text")
+        if warning_free != (strict_verdict == "pass"):
+            raise ValueError(
+                f"quality data for {task_id}: warning_free contradicts strict_verdict"
+            )
+        if sanitizer_pass != (sanitizer_verdict == "pass"):
+            raise ValueError(
+                f"quality data for {task_id}: sanitizer_pass contradicts sanitizer_verdict"
+            )
+        if not sanitizer_available and sanitizer_verdict != "sanitizer_unsupported":
+            raise ValueError(
+                f"quality data for {task_id}: sanitizer unavailable requires "
+                "sanitizer_unsupported verdict"
+            )
+        if sanitizer_available and sanitizer_verdict == "sanitizer_unsupported":
+            raise ValueError(
+                f"quality data for {task_id}: sanitizer_unsupported contradicts "
+                "available sanitizer"
+            )
+        expected_verdict = strict_verdict if strict_verdict != "pass" else sanitizer_verdict
+        expected_findings = [
+            item for item in (strict_verdict, sanitizer_verdict) if item != "pass"
+        ]
+        if verdict != expected_verdict:
+            raise ValueError(f"quality data for {task_id}: verdict is internally inconsistent")
+        if findings != expected_findings:
+            raise ValueError(f"quality data for {task_id}: findings are internally inconsistent")
+
+
+def _require_quality_coverage(tasks: list[dict], quality_by_task: dict) -> None:
+    expected_ids = {task["id"] for task in tasks}
+    quality_ids = set(quality_by_task)
+    missing = expected_ids - quality_ids
+    unknown = quality_ids - expected_ids
+    if missing or unknown:
+        details = []
+        if missing:
+            details.append(f"missing IDs: {', '.join(sorted(missing))}")
+        if unknown:
+            details.append(f"unknown IDs: {', '.join(sorted(unknown))}")
+        raise ValueError(f"quality coverage mismatch ({'; '.join(details)})")
+
+
+def _publish_aggregate(
+    results_dir: Path, run_id: str, summary: dict, provenance: dict
+) -> Path:
+    aggregates_dir = results_dir / "aggregates"
+    if aggregates_dir.is_symlink():
+        raise ValueError(f"aggregate root must not be a symlink: {aggregates_dir}")
+    aggregates_dir.mkdir(parents=True, exist_ok=True)
+    resolved_results = results_dir.resolve()
+    resolved_aggregates = aggregates_dir.resolve()
+    try:
+        resolved_aggregates.relative_to(resolved_results)
+    except ValueError as exc:
+        raise ValueError("aggregate root escapes configured results directory") from exc
+    final_dir = aggregates_dir / validate_run_id(run_id)
+    if os.path.lexists(final_dir):
+        raise FileExistsError(f"aggregate already exists: {final_dir}")
+    staging_dir = aggregates_dir / f".{run_id}.staging-{uuid.uuid4().hex}"
+    staging_dir.mkdir(exist_ok=False)
+    try:
+        _write_json_atomic(
+            staging_dir / "status.json",
+            {"run_id": run_id, "status": "running"},
+        )
+        _write_json_atomic(staging_dir / "summary.json", summary)
+        _write_json_atomic(staging_dir / "provenance.json", provenance)
+        _write_json_atomic(
+            staging_dir / "status.json",
+            {"run_id": run_id, "status": "complete", "tasks": summary["total_tasks"]},
+        )
+        if os.path.lexists(final_dir):
+            raise FileExistsError(f"aggregate already exists: {final_dir}")
+        staging_dir.rename(final_dir)
+    except Exception as exc:
+        try:
+            _write_json_atomic(
+                staging_dir / "status.json",
+                {"run_id": run_id, "status": "failed", "error": str(exc)[:1000]},
+            )
+        except Exception:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+        raise
+    return final_dir
+
+
 def _run_baseline() -> int:
     cfg_path = REPO / "configs" / "qwen25coder7b.yaml"
     pipe = load_pipeline_config(cfg_path)
@@ -288,56 +600,85 @@ def _run_baseline() -> int:
 
 def _run_quality(run_id: str) -> int:
     cfg_path = REPO / "configs" / "qwen25coder7b.yaml"
-    pipe = load_pipeline_config(cfg_path)
+    config_bytes = cfg_path.read_bytes()
+    config_hash = hashlib.sha256(config_bytes).hexdigest()
+    pipe = _parse_pipeline_config(config_bytes, cfg_path)
     tasks_path = tasks_file_from(pipe, REPO)
-    tasks = load_tasks(tasks_path)
+    tasks_bytes = tasks_path.read_bytes()
+    tasks_hash = hashlib.sha256(tasks_bytes).hexdigest()
+    tasks = _parse_tasks(tasks_bytes, tasks_path)
     results_dir = REPO / pipe["results_dir"]
     run_dir = _contained_run_path(results_dir, run_id)
-    summary_path = run_dir / "summary.json"
-    if summary_path.exists():
-        raise FileExistsError(f"summary already exists: {summary_path}")
+    directory_fd = _open_quality_run(run_dir)
+    source_artifacts = {}
+    artifacts = {}
+    try:
+        for name in ("status.json", "metadata.json", "quality_summary.json"):
+            payload, digest = _read_run_artifact(directory_fd, name)
+            artifacts[name] = payload
+            source_artifacts[name] = {
+                "path": _display_path(run_dir / name, REPO),
+                "sha256": digest,
+            }
+    finally:
+        os.close(directory_fd)
 
-    status = _read_json_object(run_dir / "status.json", "status.json")
+    status = artifacts["status.json"]
     _require_matching_run_id(status, run_id, "status.json")
     if status.get("status") != "complete":
         raise ValueError(
             f"status.json status must be complete; found {status.get('status')!r}"
         )
 
-    metadata = _read_json_object(run_dir / "metadata.json", "metadata.json")
+    metadata = artifacts["metadata.json"]
     _require_matching_run_id(metadata, run_id, "metadata.json")
-    recorded_tasks = metadata.get("tasks")
-    if not isinstance(recorded_tasks, dict):
-        raise ValueError("metadata.json tasks must be an object with a sha256 field")
-    recorded_hash = recorded_tasks.get("sha256")
-    current_hash = file_sha256(tasks_path)
-    if recorded_hash != current_hash:
-        raise ValueError(
-            "metadata task hash does not match current configured tasks file "
-            f"(recorded {recorded_hash!r}, current {current_hash})"
-        )
-    sanitizer_probe = metadata.get("sanitizer_probe")
-    if (
-        not isinstance(sanitizer_probe, dict)
-        or sanitizer_probe.get("supported") is not True
-    ):
-        raise ValueError(
-            "metadata sanitizer probe must be structured and report supported=true"
-        )
+    _require_metadata_hash(metadata, "config", config_hash)
+    _require_metadata_hash(metadata, "tasks", tasks_hash)
+    sanitizer_available = _validate_sanitizer_metadata(metadata)
 
-    quality_path = run_dir / "quality_summary.json"
-    quality_payload = _read_json_object(quality_path, "quality_summary.json")
+    quality_payload = artifacts["quality_summary.json"]
     _require_matching_run_id(quality_payload, run_id, "quality_summary.json")
     quality_by_task = _quality_results_from_payload(quality_payload)
-    rows = _collect_rows(pipe, tasks, REPO)
-    summary = summarize_rows(rows, quality_by_task)
-    _write_json_exclusive(summary_path, summary)
+    _require_quality_coverage(tasks, quality_by_task)
+    status_tasks = status.get("tasks")
+    if type(status_tasks) is not int or status_tasks != len(quality_by_task) or status_tasks != len(tasks):
+        raise ValueError(
+            "status.json tasks must equal quality row count and current task count "
+            f"({len(quality_by_task)} and {len(tasks)}); found {status_tasks!r}"
+        )
+    _validate_quality_rows(quality_by_task, sanitizer_available)
+    rows, baseline_inputs = _collect_rows_pinned(pipe, tasks, REPO)
+    summary = summarize_rows(
+        rows, quality_by_task, sanitizer_available=sanitizer_available
+    )
+    provenance = {
+        "source_quality_run": {
+            "run_id": run_id,
+            "path": _display_path(run_dir, REPO),
+        },
+        "aggregate_git_commit": command_output([
+            "git", "-C", str(CODE_REPO), "rev-parse", "HEAD",
+        ]),
+        "config": {"path": _display_path(cfg_path, REPO), "sha256": config_hash},
+        "tasks": {"path": _display_path(tasks_path, REPO), "sha256": tasks_hash},
+        "baseline_inputs": baseline_inputs,
+        "source_artifacts": source_artifacts,
+    }
+    aggregate_dir = _publish_aggregate(
+        results_dir, run_id, summary, provenance
+    )
+    summary_path = aggregate_dir / "summary.json"
 
     print(f"Compile@1      = {summary['Compile@1']:.4f}")
     print(f"Functional@1   = {summary['Functional@1']:.4f}")
     print(f"TestPassRate   = {summary['TestPassRate']:.4f}")
     print(f"WarningFree@1  = {summary['WarningFree@1']:.4f}")
-    print(f"SanitizerPass@1 = {summary['SanitizerPass@1']:.4f}")
+    sanitizer_display = (
+        f"{summary['SanitizerPass@1']:.4f}"
+        if summary["SanitizerPass@1"] is not None
+        else "unavailable"
+    )
+    print(f"SanitizerPass@1 = {sanitizer_display}")
     print(f"-> {summary_path}")
     return 0
 

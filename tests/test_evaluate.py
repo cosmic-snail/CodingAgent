@@ -45,6 +45,7 @@ def _make_quality_repo(root, run_id="quality_run"):
         "  results_dir: results\n",
         encoding="utf-8",
     )
+    config_hash = hashlib.sha256(config_path.read_bytes()).hexdigest()
     tasks_path = root / "data" / "tasks.jsonl"
     tasks_path.parent.mkdir(parents=True)
     tasks = [_task("task_a"), _task("task_b")]
@@ -65,6 +66,10 @@ def _make_quality_repo(root, run_id="quality_run"):
             "task_id": task["id"],
             "warning_free": True,
             "sanitizer_pass": True,
+            "strict_verdict": "pass",
+            "sanitizer_verdict": "pass",
+            "verdict": "pass",
+            "findings": [],
             "detail": {"retained": True},
         }
         for task in tasks
@@ -75,10 +80,15 @@ def _make_quality_repo(root, run_id="quality_run"):
     })
     _write_json(run_dir / "metadata.json", {
         "run_id": run_id,
+        "config": {
+            "path": "configs/qwen25coder7b.yaml",
+            "sha256": config_hash,
+        },
         "tasks": {
             "path": "data/tasks.jsonl",
             "sha256": hashlib.sha256(tasks_path.read_bytes()).hexdigest(),
         },
+        "sanitizer_supported": True,
         "sanitizer_probe": {"supported": True, "verdict": "supported"},
     })
     _write_json(run_dir / "quality_summary.json", {
@@ -226,7 +236,20 @@ class QualityModeTests(unittest.TestCase):
         self.assertNotEqual(code, 0)
         self.assertRegex(stderr, "escapes.*results/runs")
 
-    def test_writes_only_versioned_combined_summary(self):
+    def test_rejects_run_directory_symlink_even_with_contained_target(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            target = _make_quality_repo(root, "target_run")
+            (target.parent / "alias_run").symlink_to(target, target_is_directory=True)
+
+            code, _, stderr = _run_main(root, [
+                "--quality-run-id", "alias_run",
+            ])
+
+        self.assertNotEqual(code, 0)
+        self.assertRegex(stderr, "run directory.*symlink")
+
+    def test_publishes_immutable_aggregate_with_provenance(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             run_dir = _make_quality_repo(root)
@@ -234,45 +257,86 @@ class QualityModeTests(unittest.TestCase):
             baseline_csv = root / "results" / "results.csv"
             baseline_summary.write_bytes(b"baseline summary sentinel\n")
             baseline_csv.write_bytes(b"baseline csv sentinel\n")
+            source_before = {
+                path.name: path.read_bytes() for path in run_dir.iterdir()
+            }
 
             code, stdout, stderr = _run_main(root, [
                 "--quality-run-id", "quality_run",
             ])
 
             self.assertEqual(code, 0, stderr)
-            combined = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
+            aggregate_dir = root / "results" / "aggregates" / "quality_run"
+            self.assertTrue(aggregate_dir.is_dir(), "aggregate directory was not published")
+            summary_path = aggregate_dir / "summary.json"
+            combined = json.loads(summary_path.read_text(encoding="utf-8"))
             self.assertEqual(combined["total_tasks"], 2)
             self.assertEqual(combined["quality_tasks"], 2)
+            self.assertTrue(combined["sanitizer_available"])
+            self.assertEqual(combined["sanitizer_tasks"], 2)
             for metric in (
                 "Compile@1", "Functional@1", "TestPassRate",
                 "WarningFree@1", "SanitizerPass@1",
             ):
                 self.assertEqual(combined[metric], 1.0)
-            self.assertTrue((run_dir / "summary.json").read_bytes().endswith(b"\n"))
+            self.assertTrue(summary_path.read_bytes().endswith(b"\n"))
+            self.assertEqual(
+                set(path.name for path in aggregate_dir.iterdir()),
+                {"summary.json", "provenance.json", "status.json"},
+            )
+            aggregate_status = json.loads(
+                (aggregate_dir / "status.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(aggregate_status["status"], "complete")
+            provenance = json.loads(
+                (aggregate_dir / "provenance.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(provenance["source_quality_run"]["run_id"], "quality_run")
+            self.assertRegex(provenance["aggregate_git_commit"], r"^[0-9a-f]{40}$")
+            self.assertEqual(
+                provenance["config"]["sha256"],
+                hashlib.sha256((root / "configs" / "qwen25coder7b.yaml").read_bytes()).hexdigest(),
+            )
+            self.assertEqual(
+                provenance["tasks"]["sha256"],
+                hashlib.sha256((root / "data" / "tasks.jsonl").read_bytes()).hexdigest(),
+            )
+            self.assertEqual(len(provenance["baseline_inputs"]), 4)
+            self.assertTrue(all(
+                "path" in item and "sha256" in item
+                for item in provenance["baseline_inputs"]
+            ))
+            for artifact_name, artifact in provenance["source_artifacts"].items():
+                self.assertEqual(
+                    artifact["sha256"], hashlib.sha256(source_before[artifact_name]).hexdigest()
+                )
             self.assertEqual(baseline_summary.read_bytes(), b"baseline summary sentinel\n")
             self.assertEqual(baseline_csv.read_bytes(), b"baseline csv sentinel\n")
-            self.assertIn(str(run_dir / "summary.json"), stdout)
+            self.assertEqual(
+                {path.name: path.read_bytes() for path in run_dir.iterdir()},
+                source_before,
+            )
+            self.assertIn(str(summary_path), stdout)
 
-    def test_reads_quality_summary_once_before_publishing(self):
+    def test_reads_config_and_tasks_once_before_publishing(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             _make_quality_repo(root)
-            original_read_text = Path.read_text
-            quality_reads = 0
+            original_read_bytes = Path.read_bytes
+            reads = {"qwen25coder7b.yaml": 0, "tasks.jsonl": 0}
 
-            def tracking_read_text(path, *args, **kwargs):
-                nonlocal quality_reads
-                if path.name == "quality_summary.json":
-                    quality_reads += 1
-                return original_read_text(path, *args, **kwargs)
+            def tracking_read_bytes(path, *args, **kwargs):
+                if path.name in reads:
+                    reads[path.name] += 1
+                return original_read_bytes(path, *args, **kwargs)
 
-            with patch.object(Path, "read_text", tracking_read_text):
+            with patch.object(Path, "read_bytes", tracking_read_bytes):
                 code, _, stderr = _run_main(
                     root, ["--quality-run-id", "quality_run"]
                 )
 
         self.assertEqual(code, 0, stderr)
-        self.assertEqual(quality_reads, 1)
+        self.assertEqual(reads, {"qwen25coder7b.yaml": 1, "tasks.jsonl": 1})
 
     def test_rejects_incomplete_status(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -286,6 +350,19 @@ class QualityModeTests(unittest.TestCase):
 
         self.assertNotEqual(code, 0)
         self.assertRegex(stderr, "status.*complete")
+
+    def test_rejects_status_task_count_mismatch(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            run_dir = _make_quality_repo(root)
+            _write_json(run_dir / "status.json", {
+                "run_id": "quality_run", "status": "complete", "tasks": 1,
+            })
+
+            code, _, stderr = _run_main(root, ["--quality-run-id", "quality_run"])
+
+        self.assertNotEqual(code, 0)
+        self.assertRegex(stderr, "status.json tasks.*2")
 
     def test_rejects_mismatched_artifact_run_ids(self):
         artifact_files = ("status.json", "metadata.json", "quality_summary.json")
@@ -320,9 +397,22 @@ class QualityModeTests(unittest.TestCase):
         self.assertNotEqual(code, 0)
         self.assertRegex(stderr, "task.*hash.*current")
 
-    def test_rejects_unsupported_or_malformed_sanitizer_probe(self):
+    def test_rejects_mismatched_config_hash(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            run_dir = _make_quality_repo(root)
+            metadata_path = run_dir / "metadata.json"
+            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+            metadata["config"]["sha256"] = "0" * 64
+            _write_json(metadata_path, metadata)
+
+            code, _, stderr = _run_main(root, ["--quality-run-id", "quality_run"])
+
+        self.assertNotEqual(code, 0)
+        self.assertRegex(stderr, "config.*hash.*current")
+
+    def test_rejects_malformed_sanitizer_probe(self):
         probes = (
-            {"supported": False, "verdict": "unsupported"},
             {"supported": "true"},
             None,
         )
@@ -341,14 +431,199 @@ class QualityModeTests(unittest.TestCase):
                     )
 
                 self.assertNotEqual(code, 0)
-                self.assertRegex(stderr, "sanitizer probe.*supported")
+                self.assertRegex(stderr, "sanitizer.*probe")
+
+    def test_rejects_metadata_and_probe_contradictions(self):
+        mutations = (
+            (False, {"supported": True, "verdict": "supported"}),
+            (True, {"supported": True, "verdict": "timeout"}),
+            (False, {"supported": False, "verdict": "supported"}),
+        )
+        for sanitizer_supported, probe in mutations:
+            with self.subTest(sanitizer_supported=sanitizer_supported, probe=probe):
+                with tempfile.TemporaryDirectory() as temporary:
+                    root = Path(temporary)
+                    run_dir = _make_quality_repo(root)
+                    metadata_path = run_dir / "metadata.json"
+                    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+                    metadata["sanitizer_supported"] = sanitizer_supported
+                    metadata["sanitizer_probe"] = probe
+                    _write_json(metadata_path, metadata)
+
+                    code, _, stderr = _run_main(
+                        root, ["--quality-run-id", "quality_run"]
+                    )
+
+                self.assertNotEqual(code, 0)
+                self.assertRegex(stderr, "sanitizer.*(agree|verdict)")
+
+    def test_unsupported_sanitizer_publishes_null_metric(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            run_dir = _make_quality_repo(root)
+            metadata_path = run_dir / "metadata.json"
+            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+            metadata["sanitizer_supported"] = False
+            metadata["sanitizer_probe"] = {
+                "supported": False, "verdict": "sanitizer_unsupported",
+            }
+            _write_json(metadata_path, metadata)
+            quality_path = run_dir / "quality_summary.json"
+            quality = json.loads(quality_path.read_text(encoding="utf-8"))
+            for row in quality["tasks"]:
+                row["sanitizer_pass"] = False
+                row["sanitizer_verdict"] = "sanitizer_unsupported"
+                row["verdict"] = "sanitizer_unsupported"
+                row["findings"] = ["sanitizer_unsupported"]
+            _write_json(quality_path, quality)
+
+            code, _, stderr = _run_main(root, ["--quality-run-id", "quality_run"])
+
+            self.assertEqual(code, 0, stderr)
+            summary = json.loads(
+                (root / "results" / "aggregates" / "quality_run" / "summary.json")
+                .read_text(encoding="utf-8")
+            )
+            self.assertEqual(summary["WarningFree@1"], 1.0)
+            self.assertFalse(summary["sanitizer_available"])
+            self.assertEqual(summary["sanitizer_tasks"], 0)
+            self.assertIsNone(summary["SanitizerPass@1"])
+
+    def test_rejects_sanitizer_rows_that_contradict_availability(self):
+        cases = (False, True)
+        for sanitizer_available in cases:
+            with self.subTest(sanitizer_available=sanitizer_available):
+                with tempfile.TemporaryDirectory() as temporary:
+                    root = Path(temporary)
+                    run_dir = _make_quality_repo(root)
+                    metadata_path = run_dir / "metadata.json"
+                    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+                    quality_path = run_dir / "quality_summary.json"
+                    quality = json.loads(quality_path.read_text(encoding="utf-8"))
+                    if not sanitizer_available:
+                        metadata["sanitizer_supported"] = False
+                        metadata["sanitizer_probe"] = {
+                            "supported": False,
+                            "verdict": "sanitizer_unsupported",
+                        }
+                    else:
+                        for row in quality["tasks"]:
+                            row["sanitizer_pass"] = False
+                            row["sanitizer_verdict"] = "sanitizer_unsupported"
+                            row["verdict"] = "sanitizer_unsupported"
+                            row["findings"] = ["sanitizer_unsupported"]
+                    _write_json(metadata_path, metadata)
+                    _write_json(quality_path, quality)
+
+                    code, _, stderr = _run_main(
+                        root, ["--quality-run-id", "quality_run"]
+                    )
+
+                self.assertNotEqual(code, 0)
+                self.assertRegex(stderr, "sanitizer.*(available|unsupported)")
+
+    def test_rejects_impossible_baseline_test_counts(self):
+        cases = (
+            {"passed": True, "total": 1},
+            {"passed": -1, "total": 1},
+            {"passed": 2, "total": 1},
+            {"passed": 1, "total": 2},
+        )
+        for result_update in cases:
+            with self.subTest(result_update=result_update):
+                with tempfile.TemporaryDirectory() as temporary:
+                    root = Path(temporary)
+                    _make_quality_repo(root)
+                    result_path = root / "results" / "task_a.json"
+                    result = json.loads(result_path.read_text(encoding="utf-8"))
+                    result.update(result_update)
+                    _write_json(result_path, result)
+
+                    code, _, stderr = _run_main(
+                        root, ["--quality-run-id", "quality_run"]
+                    )
+
+                self.assertNotEqual(code, 0)
+                self.assertRegex(stderr, "task_a.*(passed|total|test count)")
+
+    def test_rejects_quality_row_verdict_boolean_contradictions(self):
+        mutations = (
+            {"warning_free": False},
+            {"sanitizer_pass": False},
+            {"verdict": "strict_warning"},
+            {"findings": ["strict_warning"]},
+        )
+        for mutation in mutations:
+            with self.subTest(mutation=mutation):
+                with tempfile.TemporaryDirectory() as temporary:
+                    root = Path(temporary)
+                    run_dir = _make_quality_repo(root)
+                    quality_path = run_dir / "quality_summary.json"
+                    quality = json.loads(quality_path.read_text(encoding="utf-8"))
+                    quality["tasks"][0].update(mutation)
+                    _write_json(quality_path, quality)
+
+                    code, _, stderr = _run_main(
+                        root, ["--quality-run-id", "quality_run"]
+                    )
+
+                self.assertNotEqual(code, 0)
+                self.assertRegex(stderr, "task_a.*(warning_free|sanitizer_pass|verdict|findings)")
+
+    def test_rejects_child_artifact_symlink(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            run_dir = _make_quality_repo(root)
+            outside = root / "outside-status.json"
+            (run_dir / "status.json").rename(outside)
+            (run_dir / "status.json").symlink_to(outside)
+
+            code, _, stderr = _run_main(root, ["--quality-run-id", "quality_run"])
+
+        self.assertNotEqual(code, 0)
+        self.assertRegex(stderr, "status.json.*(symlink|regular|nofollow)")
+
+    def test_directory_replacement_after_open_does_not_redirect_artifact_reads(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            run_dir = _make_quality_repo(root)
+            moved_run = run_dir.parent / "pinned_original"
+            original_read = evaluate._read_run_artifact
+
+            def replace_after_status(directory_fd, name):
+                result = original_read(directory_fd, name)
+                if name == "status.json":
+                    run_dir.rename(moved_run)
+                    run_dir.mkdir()
+                    _write_json(run_dir / "metadata.json", {"run_id": "attacker"})
+                return result
+
+            with patch.object(evaluate, "_read_run_artifact", replace_after_status):
+                code, _, stderr = _run_main(
+                    root, ["--quality-run-id", "quality_run"]
+                )
+
+            summary_path = (
+                root / "results" / "aggregates" / "quality_run" / "summary.json"
+            )
+
+            self.assertEqual(code, 0, stderr)
+            self.assertTrue(summary_path.is_file())
 
     def test_rejects_partial_or_malformed_quality_coverage(self):
         for quality_rows, message in (
             ([{"task_id": "task_a", "warning_free": True, "sanitizer_pass": True}], "missing.*task_b"),
             ([
-                {"task_id": "task_a", "warning_free": True, "sanitizer_pass": True},
-                {"task_id": "task_b", "warning_free": "true", "sanitizer_pass": True},
+                {
+                    "task_id": "task_a", "warning_free": True,
+                    "sanitizer_pass": True, "strict_verdict": "pass",
+                    "sanitizer_verdict": "pass", "verdict": "pass", "findings": [],
+                },
+                {
+                    "task_id": "task_b", "warning_free": "true",
+                    "sanitizer_pass": True, "strict_verdict": "pass",
+                    "sanitizer_verdict": "pass", "verdict": "pass", "findings": [],
+                },
             ], "warning_free.*bool"),
         ):
             with self.subTest(message=message):
@@ -366,18 +641,76 @@ class QualityModeTests(unittest.TestCase):
                 self.assertNotEqual(code, 0)
                 self.assertRegex(stderr, message)
 
-    def test_refuses_to_overwrite_existing_versioned_summary(self):
+    def test_refuses_to_overwrite_existing_aggregate(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            run_dir = _make_quality_repo(root)
-            summary_path = run_dir / "summary.json"
+            _make_quality_repo(root)
+            summary_path = root / "results" / "aggregates" / "quality_run" / "summary.json"
+            summary_path.parent.mkdir(parents=True)
             summary_path.write_bytes(b"existing summary sentinel\n")
 
             code, _, stderr = _run_main(root, ["--quality-run-id", "quality_run"])
 
             self.assertNotEqual(code, 0)
-            self.assertRegex(stderr, "summary.*already exists")
+            self.assertRegex(stderr, "aggregate.*already exists")
             self.assertEqual(summary_path.read_bytes(), b"existing summary sentinel\n")
+
+    def test_refuses_aggregate_root_symlink_escape(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            _make_quality_repo(root)
+            outside = root / "outside-aggregates"
+            outside.mkdir()
+            aggregate_link = root / "results" / "aggregates"
+            aggregate_link.symlink_to(outside, target_is_directory=True)
+
+            code, _, stderr = _run_main(root, ["--quality-run-id", "quality_run"])
+
+            self.assertNotEqual(code, 0)
+            self.assertRegex(stderr, "aggregate.*(symlink|escapes)")
+            self.assertFalse((outside / "quality_run").exists())
+
+    def test_publication_failure_leaves_failed_staging_and_no_final_aggregate(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            _make_quality_repo(root)
+
+            with patch.object(Path, "rename", side_effect=OSError("publish failed")):
+                code, _, stderr = _run_main(
+                    root, ["--quality-run-id", "quality_run"]
+                )
+
+            aggregates = root / "results" / "aggregates"
+            final_dir = aggregates / "quality_run"
+            staging = list(aggregates.glob(".quality_run.staging-*"))
+
+            self.assertNotEqual(code, 0)
+            self.assertIn("publish failed", stderr)
+            self.assertFalse(final_dir.exists())
+            self.assertEqual(len(staging), 1)
+            failed_status = json.loads(
+                (staging[0] / "status.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(failed_status["status"], "failed")
+
+    def test_initial_staging_write_failure_cleans_unmarked_directory(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            _make_quality_repo(root)
+
+            with patch.object(
+                evaluate, "_write_json_atomic", side_effect=OSError("initial write failed")
+            ):
+                code, _, stderr = _run_main(
+                    root, ["--quality-run-id", "quality_run"]
+                )
+
+            aggregates = root / "results" / "aggregates"
+            staging = list(aggregates.glob(".quality_run.staging-*"))
+
+            self.assertNotEqual(code, 0)
+            self.assertIn("initial write failed", stderr)
+            self.assertEqual(staging, [])
 
 
 class FunctionalPassTests(unittest.TestCase):
@@ -422,7 +755,24 @@ class SummaryRowsTests(unittest.TestCase):
         self.assertEqual(summary["TestPassRate"], 1.0)
         self.assertEqual(summary["quality_tasks"], 1)
         self.assertEqual(summary["WarningFree@1"], 0.0)
+        self.assertTrue(summary["sanitizer_available"])
+        self.assertEqual(summary["sanitizer_tasks"], 1)
         self.assertEqual(summary["SanitizerPass@1"], 1.0)
+
+    def test_unsupported_sanitizer_has_no_rate_or_denominator(self):
+        rows = [{
+            "id": "a", "category": "a", "compile": "1", "functional": "1",
+            "passed": 1, "total": 1, "error_type": "pass",
+        }]
+
+        summary = summarize_rows(rows, {
+            "a": {"warning_free": True, "sanitizer_pass": False},
+        }, sanitizer_available=False)
+
+        self.assertEqual(summary["WarningFree@1"], 1.0)
+        self.assertFalse(summary["sanitizer_available"])
+        self.assertEqual(summary["sanitizer_tasks"], 0)
+        self.assertIsNone(summary["SanitizerPass@1"])
 
     def test_quality_requires_coverage_for_every_row_id(self):
         rows = [
@@ -473,6 +823,8 @@ class SummaryRowsTests(unittest.TestCase):
 
         self.assertEqual(summary["quality_tasks"], 0)
         self.assertEqual(summary["WarningFree@1"], 0)
+        self.assertTrue(summary["sanitizer_available"])
+        self.assertEqual(summary["sanitizer_tasks"], 0)
         self.assertEqual(summary["SanitizerPass@1"], 0)
 
 
