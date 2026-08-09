@@ -278,7 +278,7 @@ def _run_capped_process(
             process.wait(timeout=timeout_s)
         except subprocess.TimeoutExpired:
             timed_out = True
-            _terminate_process_group(process)
+        _terminate_process_group(process)
         stdout_thread.join(timeout=2)
         stderr_thread.join(timeout=2)
         if stdout_thread.is_alive() or stderr_thread.is_alive():

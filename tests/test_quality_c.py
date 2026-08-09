@@ -318,6 +318,66 @@ int main(void) {{
                     except ProcessLookupError:
                         pass
 
+    @unittest.skipUnless(os.name == "posix", "process-group test requires POSIX")
+    def test_successful_parent_exit_still_terminates_descendants(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pid_path = root / "child.pid"
+            source = f"""#include <fcntl.h>
+#include <stdio.h>
+#include <unistd.h>
+int main(void) {{
+    pid_t child = fork();
+    if (child < 0) return 2;
+    if (child == 0) {{
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {{
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }} else {{
+            close(STDOUT_FILENO);
+            close(STDERR_FILENO);
+        }}
+        for (;;) pause();
+    }}
+    FILE *out = fopen({json.dumps(str(pid_path))}, "w");
+    if (!out) return 3;
+    fprintf(out, "%ld\\n", (long)child);
+    fclose(out);
+    return 0;
+}}
+"""
+            binary = root / "successful_parent_bin"
+            compiled = compile_source(compiler(), source, binary, ["-std=c11"])
+            self.assertTrue(compiled["compile_success"])
+            child_pid = None
+            try:
+                result = run_sanitized_binary(binary, 2, {})
+                for _ in range(50):
+                    if pid_path.exists():
+                        child_pid = int(pid_path.read_text(encoding="utf-8"))
+                        break
+                    time.sleep(0.01)
+                self.assertIsNotNone(child_pid)
+                alive = True
+                for _ in range(50):
+                    try:
+                        os.kill(child_pid, 0)
+                    except ProcessLookupError:
+                        alive = False
+                        break
+                    time.sleep(0.01)
+                self.assertEqual(result["verdict"], "pass")
+                self.assertTrue(result["sanitizer_pass"])
+                self.assertFalse(alive, "descendant survived successful parent exit")
+            finally:
+                if child_pid is not None:
+                    try:
+                        os.kill(child_pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+
 
 class AssessTaskTests(unittest.TestCase):
     def sample_task(self) -> dict:
