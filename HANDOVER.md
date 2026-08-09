@@ -36,7 +36,7 @@
   - `llm`：transformers 5.14.1 + bitsandbytes（备用，计划原案的 transformers 方案）
 - 模型权重：`~/models/Qwen2.5-Coder-7B-Instruct`（原始权重 15GB，4 个 safetensors 分片）
 
-## 3. 远程推理服务（运行中 ✅）
+## 3. 远程推理服务（最后验证：2026-08-09；当前状态以健康检查为准）
 
 - **地址**：`http://REMOTE_VLLM_HOST:8000/v1`（OpenAI 兼容 API）
 - **模型名**：`qwen2.5-coder-7b-instruct`（served-model-name）
@@ -83,12 +83,14 @@ results/                     （gitignore）评测结果
 ### 冻结基线证据保护（当前强制）
 
 - 不得在冻结基线的 `generated/` 或 `results/` 中原位重新生成或重跑；`--force` 会破坏性覆盖基线证据。
-- 在运行隔离尚未实现前，重跑前必须使用独立运行位置，或先完成可验证的备份与哈希核验，并只在副本上操作。
+- 在运行隔离尚未实现前，任何完整重跑都必须在已确认完整的、一次性可丢弃副本中进行；不得使用规范目录。
 - 运行隔离实现后，所有重跑都必须使用新的 run ID，绝不复用或覆盖冻结基线的 run ID 与产物。
 
+以下为**旧版、会改写产物的命令**，仅供在 v0.1.1 运行隔离实施前的可丢弃副本中使用；严禁在规范目录 `/Users/simon/CodingAgent` 执行。
+
 ```bash
-# 以下命令仅可在非冻结的独立运行目录或经核验的副本中执行。
-cd /Users/simon/CodingAgent
+# 必须先进入已确认完整的、可丢弃副本；不能是 /Users/simon/CodingAgent。
+cd /path/to/disposable-verified-copy
 ./run_all.sh                    # 一键：generate → compile → test → evaluate
 python3 src/generate.py --task c001_max_of --force   # 单任务重生成；会覆盖该运行目录的证据
 python3 src/generate.py --force                      # 全量重生成；会覆盖该运行目录的证据
@@ -126,7 +128,7 @@ python3 src/compile_c.py && python3 src/run_tests.py && python3 src/evaluate.py
 2. **任务契约**：审计并固化任务 description、signature、输入前置条件和测试期望的一致性。
 3. **严格告警与 sanitizer 通道**：加入 strict warnings、ASan/UBSan，并用不安全 fixture 验证检出能力。
 4. **运行元数据**：记录可追溯的配置、版本、命令和结果来源。
-5. **保全证据地复现 Baseline v0.1**：先核验冻结产物的备份/哈希；仅在独立副本（或隔离后新的 run ID）中重跑，再与冻结结果比较，确认 12/12 编译、12/12 功能、73/73 测试。
+5. **保全证据地复现 Baseline v0.1**：保留冻结产物不动；仅在已确认完整的可丢弃副本（或隔离后新的 run ID）中重跑，再与保存的基线结果比较，确认 12/12 编译、12/12 功能、73/73 测试。
 6. **单独制定 v0.2 实施计划**：再进入 trace schema、scan harness 与工业控制试点。
 
 ## 9. 已知限制
@@ -142,8 +144,9 @@ python3 src/compile_c.py && python3 src/run_tests.py && python3 src/evaluate.py
 新 agent 接手后依次执行：
 
 ```bash
-curl -s http://REMOTE_VLLM_HOST:8000/v1/models        # 服务存活
 cd /Users/simon/CodingAgent
-./run_all.sh                                        # 全流程可复现（结果应与 §5 基线一致）
-git log --oneline                                   # 应见 4 个提交
+curl -s http://REMOTE_VLLM_HOST:8000/v1/models        # 只读：服务健康检查
+find generated -name code.c -type f | wc -l          # 只读：应为 12
+sed -n '1,160p' results/summary.json                 # 只读：确认 12 tasks、73/73 cases、三项指标均为 1.0
+git log --oneline -n 8                               # 只读：检查近期历史或定位已知 baseline 提交
 ```
