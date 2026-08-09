@@ -1,6 +1,7 @@
 # 交接文档 — LLM 工业控制代码生成实验（Baseline v0.1 已冻结）
 
 > 编写日期：2026-08-07
+> 最后更新：2026-08-09
 > 适用对象：接手本项目的 agent / 开发者
 > 原始计划：[`plan/llm_coding_experiment_plan_v0.md`](plan/llm_coding_experiment_plan_v0.md)
 > 当前权威路线：[`plan/llm_coding_experiment_plan_v1.md`](plan/llm_coding_experiment_plan_v1.md)
@@ -15,7 +16,8 @@
 研究路线：
 
 ```
-通用 C 代码生成 (Phase 0 ✅) → C 工业控制任务 (Phase 1) → C/ST 双语言对比 (Phase 2)
+通用 C 代码生成 (Phase 0 ✅) → 评测加固前置阶段 (Phase 0.5 / Baseline v0.1.1) → C 工业控制任务 (Phase 1)
+→ C/ST 双语言对比 (Phase 2)
 → 真实 PLC 时序语义 (Phase 3) → 编译/验证反馈修复 (Phase 4/5)
 ```
 
@@ -78,11 +80,18 @@ results/                     （gitignore）评测结果
 
 ## 5. 运行手册
 
+### 冻结基线证据保护（当前强制）
+
+- 不得在冻结基线的 `generated/` 或 `results/` 中原位重新生成或重跑；`--force` 会破坏性覆盖基线证据。
+- 在运行隔离尚未实现前，重跑前必须使用独立运行位置，或先完成可验证的备份与哈希核验，并只在副本上操作。
+- 运行隔离实现后，所有重跑都必须使用新的 run ID，绝不复用或覆盖冻结基线的 run ID 与产物。
+
 ```bash
+# 以下命令仅可在非冻结的独立运行目录或经核验的副本中执行。
 cd /Users/simon/CodingAgent
 ./run_all.sh                    # 一键：generate → compile → test → evaluate
-python3 src/generate.py --task c001_max_of --force   # 单任务重生成
-python3 src/generate.py --force                      # 全量重新生成（prompt/数据变化后必须）
+python3 src/generate.py --task c001_max_of --force   # 单任务重生成；会覆盖该运行目录的证据
+python3 src/generate.py --force                      # 全量重生成；会覆盖该运行目录的证据
 python3 src/compile_c.py && python3 src/run_tests.py && python3 src/evaluate.py
 ```
 
@@ -117,7 +126,7 @@ python3 src/compile_c.py && python3 src/run_tests.py && python3 src/evaluate.py
 2. **任务契约**：审计并固化任务 description、signature、输入前置条件和测试期望的一致性。
 3. **严格告警与 sanitizer 通道**：加入 strict warnings、ASan/UBSan，并用不安全 fixture 验证检出能力。
 4. **运行元数据**：记录可追溯的配置、版本、命令和结果来源。
-5. **复现 Baseline v0.1**：确认冻结基线仍为 12/12 编译、12/12 功能、73/73 测试。
+5. **保全证据地复现 Baseline v0.1**：先核验冻结产物的备份/哈希；仅在独立副本（或隔离后新的 run ID）中重跑，再与冻结结果比较，确认 12/12 编译、12/12 功能、73/73 测试。
 6. **单独制定 v0.2 实施计划**：再进入 trace schema、scan harness 与工业控制试点。
 
 ## 9. 已知限制
