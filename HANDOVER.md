@@ -1,9 +1,10 @@
-# 交接文档 — LLM 工业控制代码生成实验（Phase 0 完成）
+# 交接文档 — LLM 工业控制代码生成实验（Baseline v0.1 已冻结）
 
 > 编写日期：2026-08-07
 > 适用对象：接手本项目的 agent / 开发者
-> 配套计划：[`plan/llm_coding_experiment_plan_v0.md`](plan/llm_coding_experiment_plan_v0.md)（权威路线图）
-> 上一阶段交接要点：**Phase 0（通用 C 代码生成 Pipeline）已全部完成并验证**，下一步是 Phase 1（工业控制 Benchmark）。
+> 原始计划：[`plan/llm_coding_experiment_plan_v0.md`](plan/llm_coding_experiment_plan_v0.md)
+> 当前权威路线：[`plan/llm_coding_experiment_plan_v1.md`](plan/llm_coding_experiment_plan_v1.md)
+> 当前状态：**Baseline v0.1 已冻结，正在进入 Phase 0.5 / Baseline v0.1.1。**
 
 ---
 
@@ -108,20 +109,21 @@ python3 src/compile_c.py && python3 src/run_tests.py && python3 src/evaluate.py
 - result_format 与签名返回类型匹配（当前仅支持 `%d` 单值输出）
 - 期望值必须与 description 逐字核对
 
-## 8. 下一步工作（按计划 §18 顺序）
+## 8. 下一步工作（Phase 0.5 / Baseline v0.1.1）
 
-1. **Step 5：30 个 C Industrial Control Tasks**（计划 §5/§6）——三类各 ~10 个：
-   - Basic Control（Start/Stop、Latch、Set/Reset、Alarm、Threshold…）
-   - Industrial Logic（Forward/Reverse 互锁、Pump、Tank Filling、Conveyor…）
-   - Temporal-Like（scan counter 模拟：delayed start/stop、debounce、watchdog、pulse…）
-   - 统一接口 `void plc_scan(State *state, bool inputs..., bool *outputs...)`，每调用一次 = 一个 scan cycle
-2. **Step 6：Input Trace Testing**（计划 §7）——多周期输入序列 → 期望输出序列，**需要先扩展 harness**：目前按行比对只支持无状态函数；trace 测试需要 (a) 支持结构体状态参数 (b) setup 执行多周期循环 (c) 输出序列按周期解析。建议在 run_tests.py 增加 trace 模式（每周期输出一行，逐行比对 + safety property 检查）。
-3. 之后：Step 7 ST 迁移（同一批任务换 ST 后端）、Step 8 C vs ST 对比分析；prompt 策略实验（P0-P3，计划 §14）随时可并行。
+按以下顺序推进；完成本阶段退出门槛后，再创建独立的 v0.2 实施计划：
+
+1. **Evaluator 单元测试**：覆盖指标计算与关键错误分类。
+2. **任务契约**：审计并固化任务 description、signature、输入前置条件和测试期望的一致性。
+3. **严格告警与 sanitizer 通道**：加入 strict warnings、ASan/UBSan，并用不安全 fixture 验证检出能力。
+4. **运行元数据**：记录可追溯的配置、版本、命令和结果来源。
+5. **复现 Baseline v0.1**：确认冻结基线仍为 12/12 编译、12/12 功能、73/73 测试。
+6. **单独制定 v0.2 实施计划**：再进入 trace schema、scan harness 与工业控制试点。
 
 ## 9. 已知限制
 
 - 错误分类的 timeout 路径未实测（逻辑简单，subprocess.TimeoutExpired）
-- 无单元测试（tests/ 目录空）——evaluate 指标计算、extract 逻辑建议补测
+- evaluator 单元测试、任务契约、严格告警/sanitizer 与运行元数据尚未实施（Phase 0.5 范围）
 - harness 不支持结构体/多返回值/字符串输出（trace 测试前必须扩展）
 - 远程服务是 nohup 后台进程，机器重启后需手动重启（命令见 §3）
 - git 仓库只有本机一份，无 remote

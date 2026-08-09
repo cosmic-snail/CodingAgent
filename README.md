@@ -1,7 +1,8 @@
 # LLM Industrial Code Generation — Phase 0: C Code Benchmark Pipeline
 
-大语言模型工业控制代码生成实验（计划见 [`plan/llm_coding_experiment_plan_v0.md`](plan/llm_coding_experiment_plan_v0.md)）。
-本阶段（Phase 0）验证通用 C 代码生成的完整实验流水线：**生成 → 编译 → 测试 → 评估**。
+大语言模型工业控制代码生成实验。
+当前执行路线：[`plan/llm_coding_experiment_plan_v1.md`](plan/llm_coding_experiment_plan_v1.md)；原始研究方案：[`plan/llm_coding_experiment_plan_v0.md`](plan/llm_coding_experiment_plan_v0.md)。
+已冻结基线：**Phase 0 / Baseline v0.1**。本阶段验证通用 C 代码生成的完整实验流水线：**生成 → 编译 → 测试 → 评估**。
 
 ## 架构
 
