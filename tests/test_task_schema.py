@@ -20,7 +20,7 @@ def valid_task() -> dict:
         "title": "Return one",
         "description": "Return the value one.",
         "signature": "int answer(void)",
-        "result_format": "integer",
+        "result_format": "%d",
         "tests": [{"call": "answer()", "expected": 1}],
         "contract": {
             "valid_inputs": "No inputs.",
@@ -88,10 +88,10 @@ class TaskSchemaTests(unittest.TestCase):
         with self.assertRaisesRegex(TaskValidationError, "list"):
             validate_tasks((valid_task(),))
 
-    def test_setup_must_be_a_string_when_present(self):
+    def test_per_case_setup_must_be_a_string_when_present(self):
         task = valid_task()
-        task["setup"] = 3
-        with self.assertRaisesRegex(TaskValidationError, "setup"):
+        task["tests"][0]["setup"] = 3
+        with self.assertRaisesRegex(TaskValidationError, r"tests\[0\]\.setup"):
             validate_task(task)
 
     def test_expected_must_be_a_json_scalar(self):

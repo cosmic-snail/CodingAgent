@@ -49,9 +49,6 @@ def _validate_task_schema(task: Mapping[str, Any], require_contract: bool) -> No
     if task["language"] != "c":
         raise TaskValidationError("language must be c")
 
-    if "setup" in task and not isinstance(task["setup"], str):
-        raise TaskValidationError("setup must be a string")
-
     tests = task["tests"]
     if not isinstance(tests, list) or not tests:
         raise TaskValidationError("tests must be a non-empty list")
@@ -61,6 +58,8 @@ def _validate_task_schema(task: Mapping[str, Any], require_contract: bool) -> No
         if "call" not in case:
             raise TaskValidationError(f"tests[{index}].call is required")
         _require_text(case["call"], f"tests[{index}].call")
+        if "setup" in case and not isinstance(case["setup"], str):
+            raise TaskValidationError(f"tests[{index}].setup must be a string")
         if "expected" not in case:
             raise TaskValidationError(f"tests[{index}].expected is required")
         if not isinstance(case["expected"], (str, int, float, bool)):
