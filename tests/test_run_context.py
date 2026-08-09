@@ -3,14 +3,17 @@ import hashlib
 import json
 import sys
 import tempfile
+import types
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
 
+import run_context
 from run_context import (
     collect_run_metadata,
     file_sha256,
@@ -58,6 +61,7 @@ class RunContextTests(unittest.TestCase):
                 baseline_flags=["-O0"],
                 strict_flags=["-Wall"],
                 sanitizer_flags=["-fsanitize=address"],
+                require_clean=False,
             )
 
             self.assertEqual(metadata["run_id"], "run-1")
@@ -71,11 +75,11 @@ class RunContextTests(unittest.TestCase):
             self.assertEqual(metadata["tasks_path_resolved"], str(tasks_path.resolve()))
             expected_commit = __import__("subprocess").check_output(
                 ["git", "-C", str(REPO), "rev-parse", "HEAD"], text=True
-            ).strip()
+            ).rstrip("\r\n")
             expected_status = __import__("subprocess").check_output(
                 ["git", "-C", str(REPO), "status", "--porcelain=v1", "--untracked-files=all"],
                 text=True,
-            ).strip()
+            ).rstrip("\r\n")
             self.assertEqual(metadata["git_commit"], expected_commit)
             self.assertEqual(metadata["git_status_porcelain"], expected_status)
             self.assertEqual(metadata["git_dirty"], bool(expected_status))
@@ -115,7 +119,8 @@ class RunContextTests(unittest.TestCase):
         config_path = REPO / "configs" / "qwen25coder7b.yaml"
         tasks_path = REPO / "data" / "general_c" / "tasks.jsonl"
         metadata = collect_run_metadata(
-            "run-2", config_path, tasks_path, "cc", baseline, strict, sanitizer
+            "run-2", config_path, tasks_path, "cc", baseline, strict, sanitizer,
+            require_clean=False,
         )
         baseline.append("-g")
         strict.append("-Wextra")
@@ -147,6 +152,48 @@ class RunContextTests(unittest.TestCase):
 
             output = write_run_metadata(run_dir, {"run_id": "retry"})
             self.assertEqual(json.loads(output.read_text(encoding="utf-8")), {"run_id": "retry"})
+
+    def test_git_status_output_preserves_porcelain_status_columns(self):
+        for raw, expected in ((" M file\n", " M file"), ("M  file\n", "M  file"), ("M  file", "M  file")):
+            with self.subTest(raw=raw):
+                with patch("run_context.subprocess.run", return_value=types.SimpleNamespace(stdout=raw)):
+                    self.assertEqual(run_context._git_status_output(["git", "status"]), expected)
+
+    def test_collect_run_metadata_rejects_dirty_state_by_default(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config_path = root / "config.yaml"
+            tasks_path = root / "tasks.jsonl"
+            config_path.write_text("model: test\n", encoding="utf-8")
+            tasks_path.write_text('{"id": "task"}\n', encoding="utf-8")
+            with patch("run_context._git_status_output", return_value=" M file"):
+                with self.assertRaisesRegex(RuntimeError, "dirty"):
+                    collect_run_metadata(
+                        "run-dirty", config_path, tasks_path, "cc", [], [], []
+                    )
+
+    def test_collect_run_metadata_can_record_exact_dirty_status_for_diagnostics(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config_path = root / "config.yaml"
+            tasks_path = root / "tasks.jsonl"
+            config_path.write_text("model: test\n", encoding="utf-8")
+            tasks_path.write_text('{"id": "task"}\n', encoding="utf-8")
+            with patch("run_context._git_status_output", return_value="M  file"):
+                metadata = collect_run_metadata(
+                    "run-dirty", config_path, tasks_path, "cc", [], [], [], require_clean=False
+                )
+            self.assertTrue(metadata["git_dirty"])
+            self.assertEqual(metadata["git_status_porcelain"], "M  file")
+
+    def test_write_run_metadata_cleans_temp_file_after_publication_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run_dir = Path(directory) / "run-1"
+            with patch("run_context.os.link", side_effect=OSError("link failed")):
+                with self.assertRaisesRegex(OSError, "link failed"):
+                    write_run_metadata(run_dir, {"run_id": "run-1"})
+            self.assertFalse((run_dir / "metadata.json").exists())
+            self.assertEqual(list(run_dir.glob(".metadata.json.*")), [])
 
 
 if __name__ == "__main__":

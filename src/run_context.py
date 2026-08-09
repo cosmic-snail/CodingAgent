@@ -55,6 +55,17 @@ def _combined_command_output(command: list[str]) -> str:
     ).stdout.strip()
 
 
+def _git_status_output(command: list[str]) -> str:
+    """Return porcelain status while preserving its leading status columns."""
+    return subprocess.run(
+        command,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=COMMAND_TIMEOUT_SECONDS,
+    ).stdout.rstrip("\r\n")
+
+
 def _recorded_input_path(path: Path) -> tuple[Path, str]:
     """Resolve an input and return both its absolute and stable display paths."""
     resolved = Path(path).resolve()
@@ -73,8 +84,14 @@ def collect_run_metadata(
     baseline_flags: list[str],
     strict_flags: list[str],
     sanitizer_flags: list[str],
+    require_clean: bool = True,
 ) -> dict:
     """Collect the versioned inputs and toolchain used for one experiment run."""
+    git_status = _git_status_output(
+        ["git", "-C", str(REPO), "status", "--porcelain=v1", "--untracked-files=all"]
+    )
+    if git_status and require_clean:
+        raise RuntimeError("repository is dirty; commit or remove source changes before a run")
     resolved_config, recorded_config = _recorded_input_path(config_path)
     resolved_tasks, recorded_tasks = _recorded_input_path(tasks_path)
     located_compiler = shutil.which(compiler) or compiler
@@ -82,9 +99,6 @@ def collect_run_metadata(
     version_output = _combined_command_output([located_compiler, "--version"])
     if not version_output:
         raise RuntimeError("compiler --version produced no output")
-    git_status = command_output(
-        ["git", "-C", str(REPO), "status", "--porcelain=v1", "--untracked-files=all"]
-    )
     compiler_path = str(located_compiler)
     compiler_version = version_output.splitlines()[0]
     return {
