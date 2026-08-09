@@ -16,6 +16,38 @@ from pathlib import Path
 from utils import REPO, load_pipeline_config, load_tasks, tasks_file_from
 
 
+def compare_output(task: dict, stdout: str) -> dict:
+    """Compare a test binary's stdout with the expected task results."""
+    got_lines = [line.strip() for line in stdout.splitlines() if line.strip()]
+    tests = task["tests"]
+    results = []
+    passed = 0
+    for i, test in enumerate(tests):
+        expected = str(test["expected"]).strip()
+        got = got_lines[i] if i < len(got_lines) else "<no output>"
+        ok = got == expected
+        passed += int(ok)
+        results.append({
+            "case": i, "call": test["call"], "expected": expected,
+            "got": got, "pass": ok,
+        })
+
+    extra_output = got_lines[len(tests):]
+    if extra_output:
+        verdict = "unexpected_output"
+    elif passed == len(tests):
+        verdict = "pass"
+    else:
+        verdict = "wrong_answer"
+    return {
+        "verdict": verdict,
+        "tests": results,
+        "passed": passed,
+        "total": len(tests),
+        "extra_output": extra_output,
+    }
+
+
 def run_task(task: dict, bin_path: Path, timeout_s: float) -> dict:
     t0 = time.time()
     try:
@@ -36,23 +68,10 @@ def run_task(task: dict, bin_path: Path, timeout_s: float) -> dict:
             "stderr": proc.stderr.strip()[:2000],
         }
 
-    got_lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
-    tests = task["tests"]
-    results = []
-    passed = 0
-    for i, test in enumerate(tests):
-        expected = str(test["expected"]).strip()
-        got = got_lines[i] if i < len(got_lines) else "<no output>"
-        ok = got == expected
-        passed += int(ok)
-        results.append({
-            "case": i, "call": test["call"], "expected": expected,
-            "got": got, "pass": ok,
-        })
-    verdict = "pass" if passed == len(tests) else "wrong_answer"
+    comparison = compare_output(task, proc.stdout)
     return {
-        "task_id": task["id"], "verdict": verdict,
-        "tests": results, "passed": passed, "total": len(tests),
+        "task_id": task["id"],
+        **comparison,
         "elapsed_s": round(elapsed, 3),
         "stderr": (proc.stderr.strip() or "")[:2000],
     }
