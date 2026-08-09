@@ -18,6 +18,7 @@ import json
 import os
 import re
 import stat
+import subprocess
 import sys
 import uuid
 from collections import Counter, defaultdict
@@ -26,14 +27,12 @@ from pathlib import Path
 
 import yaml
 
-from run_context import command_output
 from task_schema import validate_tasks
 from utils import REPO, load_pipeline_config, load_tasks, tasks_file_from
 
 ERROR_ORDER = ["compile_error", "runtime_error", "timeout", "wrong_answer", "unexpected_output", "pass"]
 SAFE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*\Z")
 SAFE_PATH_COMPONENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
-CODE_REPO = Path(__file__).resolve().parent.parent
 
 
 def load_quality_results(path: Path) -> dict:
@@ -110,6 +109,79 @@ def _open_pinned_directory(path: Path, label: str) -> int:
         os.close(descriptor)
         raise ValueError(f"{label} is not a directory: {path}")
     return descriptor
+
+
+def _pin_absolute_directory(
+    path: Path, cleanup: ExitStack
+) -> tuple[int, list[tuple[int, str, int]]]:
+    if not path.is_absolute():
+        raise ValueError(f"repository root must be absolute: {path}")
+    root_fd = _open_pinned_directory(Path("/"), "filesystem root")
+    cleanup.callback(os.close, root_fd)
+    parent_fd = root_fd
+    ancestry = []
+    for component in path.parts[1:]:
+        if component in ("", ".", ".."):
+            raise ValueError(f"repository root contains unsafe component: {component!r}")
+        child_fd = _open_child_directory(
+            parent_fd, component, "repository ancestry"
+        )
+        cleanup.callback(os.close, child_fd)
+        ancestry.append((parent_fd, component, child_fd))
+        parent_fd = child_fd
+    return parent_fd, ancestry
+
+
+def _read_regular_file_at(
+    root_fd: int, components: tuple[str, ...], label: str
+) -> bytes:
+    if not components:
+        raise ValueError(f"{label} path must name a file")
+    opened = []
+    parent_fd = root_fd
+    try:
+        for component in components[:-1]:
+            directory_fd = _open_child_directory(parent_fd, component, label)
+            opened.append(directory_fd)
+            parent_fd = directory_fd
+        descriptor = os.open(
+            components[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent_fd
+        )
+        try:
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                raise ValueError(f"{label} must be a regular non-symlink file")
+            chunks = []
+            while True:
+                chunk = os.read(descriptor, 1024 * 1024)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+            return b"".join(chunks)
+        finally:
+            os.close(descriptor)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise OSError(f"cannot read pinned {label}: {exc}") from exc
+    finally:
+        for descriptor in reversed(opened):
+            os.close(descriptor)
+
+
+def _git_commit_from_pinned_repo(repo_fd: int) -> str:
+    completed = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        pass_fds=(repo_fd,),
+        preexec_fn=lambda: os.fchdir(repo_fd),
+    )
+    commit = completed.stdout.strip()
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise RuntimeError(f"git returned malformed commit for pinned repository: {commit!r}")
+    return commit
 
 
 def _open_child_directory(
@@ -426,42 +498,44 @@ def _collect_rows(pipe: dict, tasks: list[dict], repo: Path) -> list[dict]:
     return rows
 
 
-def _display_path(path: Path, repo: Path) -> str:
-    resolved = path.resolve()
-    try:
-        return str(resolved.relative_to(repo.resolve()))
-    except ValueError:
-        return str(resolved)
-
-
-def _read_baseline_json(
-    path: Path, label: str, repo: Path, manifest: list[dict]
+def _read_baseline_json_at(
+    directory_fd: int,
+    components: tuple[str, ...],
+    display_path: str,
+    label: str,
+    manifest: list[dict],
 ) -> dict | None:
-    recorded_path = _display_path(path, repo)
     try:
-        data = path.read_bytes()
+        data = _read_regular_file_at(directory_fd, components, label)
     except FileNotFoundError:
-        manifest.append({"path": recorded_path, "sha256": None})
+        manifest.append({"path": display_path, "sha256": None})
         return None
     manifest.append({
-        "path": recorded_path,
+        "path": display_path,
         "sha256": hashlib.sha256(data).hexdigest(),
     })
     return _parse_json_object(data, label)
 
 
 def _collect_rows_pinned(
-    pipe: dict, tasks: list[dict], repo: Path
+    tasks: list[dict],
+    repo_fd: int,
+    results_fd: int,
+    generated_components: tuple[str, ...],
+    results_components: tuple[str, ...],
 ) -> tuple[list[dict], list[dict]]:
-    gen_dir = repo / pipe["generated_dir"]
-    results_dir = repo / pipe["results_dir"]
     rows = []
     manifest = []
     for task in tasks:
         tid = task["id"]
-        compile_path = gen_dir / tid / "compile.json"
-        compile_info = _read_baseline_json(
-            compile_path, f"compile result for {tid}", repo, manifest
+        compile_components = (*generated_components, tid, "compile.json")
+        compile_display = str(Path(*compile_components))
+        compile_info = _read_baseline_json_at(
+            repo_fd,
+            compile_components,
+            compile_display,
+            f"compile result for {tid}",
+            manifest,
         )
         if compile_info is None:
             rows.append({
@@ -480,9 +554,14 @@ def _collect_rows_pinned(
             })
             continue
 
-        result_path = results_dir / f"{tid}.json"
-        result = _read_baseline_json(
-            result_path, f"functional result for {tid}", repo, manifest
+        result_name = f"{tid}.json"
+        result_display = str(Path(*results_components) / result_name)
+        result = _read_baseline_json_at(
+            results_fd,
+            (result_name,),
+            result_display,
+            f"functional result for {tid}",
+            manifest,
         ) or {}
         verdict = result.get("verdict", "runtime_error")
         passed = result.get("passed", 0)
@@ -790,14 +869,24 @@ def _run_quality_with_repo(
     cleanup: ExitStack,
     repo_ancestry: list[tuple[int, str, int]],
 ) -> int:
-    cfg_path = REPO / "configs" / "qwen25coder7b.yaml"
-    config_bytes = cfg_path.read_bytes()
+    config_components = ("configs", "qwen25coder7b.yaml")
+    config_display = str(Path(*config_components))
+    config_bytes = _read_regular_file_at(
+        repo_fd, config_components, "pipeline config"
+    )
     config_hash = hashlib.sha256(config_bytes).hexdigest()
-    pipe = _parse_pipeline_config(config_bytes, cfg_path)
-    tasks_path = tasks_file_from(pipe, REPO)
-    tasks_bytes = tasks_path.read_bytes()
+    pipe = _parse_pipeline_config(config_bytes, Path(config_display))
+    tasks_components = _safe_relative_components(
+        pipe.get("tasks_file", "data/general_c/tasks.jsonl"),
+        "pipeline tasks_file",
+    )
+    tasks_display = str(Path(*tasks_components))
+    tasks_bytes = _read_regular_file_at(repo_fd, tasks_components, "tasks file")
     tasks_hash = hashlib.sha256(tasks_bytes).hexdigest()
-    tasks = _parse_tasks(tasks_bytes, tasks_path)
+    tasks = _parse_tasks(tasks_bytes, Path(tasks_display))
+    generated_components = _safe_relative_components(
+        pipe.get("generated_dir"), "pipeline generated_dir"
+    )
     results_components = _safe_relative_components(
         pipe.get("results_dir"), "pipeline results_dir"
     )
@@ -805,7 +894,6 @@ def _run_quality_with_repo(
     results_fd, ancestry = _pin_results_directory(
         repo_fd, results_components, cleanup, repo_ancestry
     )
-    run_dir = results_dir / "runs" / run_id
     directory_fd = _open_quality_run_at(results_fd, run_id)
     source_artifacts = {}
     artifacts = {}
@@ -814,7 +902,7 @@ def _run_quality_with_repo(
             payload, digest = _read_run_artifact(directory_fd, name)
             artifacts[name] = payload
             source_artifacts[name] = {
-                "path": _display_path(run_dir / name, REPO),
+                "path": str(Path(*results_components) / "runs" / run_id / name),
                 "sha256": digest,
             }
     finally:
@@ -842,22 +930,26 @@ def _run_quality_with_repo(
         raise ValueError(
             "status.json tasks must equal quality row count and current task count "
             f"({len(quality_by_task)} and {len(tasks)}); found {status_tasks!r}"
-        )
+    )
     _validate_quality_rows(quality_by_task, sanitizer_available)
-    rows, baseline_inputs = _collect_rows_pinned(pipe, tasks, REPO)
+    rows, baseline_inputs = _collect_rows_pinned(
+        tasks,
+        repo_fd,
+        results_fd,
+        generated_components,
+        results_components,
+    )
     summary = summarize_rows(
         rows, quality_by_task, sanitizer_available=sanitizer_available
     )
     provenance = {
         "source_quality_run": {
             "run_id": run_id,
-            "path": _display_path(run_dir, REPO),
+            "path": str(Path(*results_components) / "runs" / run_id),
         },
-        "aggregate_git_commit": command_output([
-            "git", "-C", str(CODE_REPO), "rev-parse", "HEAD",
-        ]),
-        "config": {"path": _display_path(cfg_path, REPO), "sha256": config_hash},
-        "tasks": {"path": _display_path(tasks_path, REPO), "sha256": tasks_hash},
+        "aggregate_git_commit": _git_commit_from_pinned_repo(repo_fd),
+        "config": {"path": config_display, "sha256": config_hash},
+        "tasks": {"path": tasks_display, "sha256": tasks_hash},
         "baseline_inputs": baseline_inputs,
         "source_artifacts": source_artifacts,
     }
@@ -882,11 +974,7 @@ def _run_quality_with_repo(
 
 def _run_quality(run_id: str) -> int:
     with ExitStack() as cleanup:
-        repo_fd = _open_pinned_directory(REPO, "repository root")
-        repo_parent_fd = _open_pinned_directory(REPO.parent, "repository parent")
-        cleanup.callback(os.close, repo_parent_fd)
-        cleanup.callback(os.close, repo_fd)
-        repo_ancestry = [(repo_parent_fd, REPO.name, repo_fd)]
+        repo_fd, repo_ancestry = _pin_absolute_directory(REPO, cleanup)
         _validate_pinned_ancestry(repo_ancestry)
         return _run_quality_with_repo(
             run_id, repo_fd, cleanup, repo_ancestry

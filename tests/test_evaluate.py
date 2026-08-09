@@ -3,10 +3,11 @@ import hashlib
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -101,7 +102,12 @@ def _make_quality_repo(root, run_id="quality_run"):
 def _run_main(root, argv):
     stdout = io.StringIO()
     stderr = io.StringIO()
-    with patch.object(evaluate, "REPO", root):
+    evaluated_root = root.resolve() if "--quality-run-id" in argv else root
+    with patch.object(evaluate, "REPO", evaluated_root), patch.object(
+        evaluate,
+        "_git_commit_from_pinned_repo",
+        return_value="0123456789abcdef0123456789abcdef01234567",
+    ):
         with redirect_stdout(stdout), redirect_stderr(stderr):
             return_code = evaluate.main(argv)
     return return_code, stdout.getvalue(), stderr.getvalue()
@@ -162,30 +168,137 @@ class LoadQualityResultsTests(unittest.TestCase):
 
 
 class QualityModeTests(unittest.TestCase):
+    def test_git_commit_is_read_from_pinned_repository_fd(self):
+        with ExitStack() as cleanup:
+            repo_fd, ancestry = evaluate._pin_absolute_directory(
+                REPO_ROOT.resolve(), cleanup
+            )
+            evaluate._validate_pinned_ancestry(ancestry)
+            actual = evaluate._git_commit_from_pinned_repo(repo_fd)
+
+        expected = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        self.assertEqual(actual, expected)
+
+    def test_moving_repository_parent_after_initial_validation_fails_closed(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            top = Path(temporary)
+            container = top / "container"
+            root = container / "repo"
+            moved_container = top / "moved-container"
+            outside = top / "outside"
+            _make_quality_repo(root)
+            _make_quality_repo(outside / "repo")
+            original_validate = evaluate._validate_pinned_ancestry
+            moved = False
+
+            def move_parent_after_validation(ancestry):
+                nonlocal moved
+                original_validate(ancestry)
+                if not moved:
+                    container.rename(moved_container)
+                    container.symlink_to(outside, target_is_directory=True)
+                    moved = True
+
+            with patch.object(
+                evaluate,
+                "_validate_pinned_ancestry",
+                move_parent_after_validation,
+            ):
+                code, _, stderr = _run_main(
+                    root, ["--quality-run-id", "quality_run"]
+                )
+
+            self.assertTrue(moved)
+            self.assertNotEqual(code, 0)
+            self.assertRegex(stderr, "ancestry|changed|symlink")
+            self.assertFalse(
+                (outside / "repo" / "results" / "aggregates" / "quality_run")
+                .exists()
+            )
+
+    def test_repository_aba_cannot_mix_path_inputs_with_pinned_publication(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            root = parent / "repo"
+            pinned_root = parent / "pinned-repo"
+            replacement_root = parent / "replacement-repo"
+            _make_quality_repo(root)
+            original_validate = evaluate._validate_pinned_ancestry
+            original_collect = evaluate._collect_rows_pinned
+            swapped = False
+            restored = False
+
+            def swap_after_initial_validation(ancestry):
+                nonlocal swapped
+                original_validate(ancestry)
+                if not swapped:
+                    root.rename(pinned_root)
+                    _make_quality_repo(root)
+                    _write_json(root / "generated" / "task_a" / "compile.json", {
+                        "compile_success": False,
+                        "error": "attacker compile failure",
+                    })
+                    swapped = True
+
+            def collect_then_restore(*args, **kwargs):
+                nonlocal restored
+                result = original_collect(*args, **kwargs)
+                root.rename(replacement_root)
+                pinned_root.rename(root)
+                restored = True
+                return result
+
+            with patch.object(
+                evaluate,
+                "_validate_pinned_ancestry",
+                swap_after_initial_validation,
+            ), patch.object(
+                evaluate,
+                "_collect_rows_pinned",
+                collect_then_restore,
+            ):
+                code, _, stderr = _run_main(
+                    root, ["--quality-run-id", "quality_run"]
+                )
+
+            self.assertTrue(swapped)
+            self.assertTrue(restored)
+            if code != 0:
+                self.assertRegex(stderr, "ancestry|changed|repository")
+            else:
+                summary = json.loads(
+                    (root / "results" / "aggregates" / "quality_run" / "summary.json")
+                    .read_text(encoding="utf-8")
+                )
+                self.assertEqual(summary["Compile@1"], 1.0)
+                self.assertEqual(summary["Functional@1"], 1.0)
+                self.assertEqual(summary["TestPassRate"], 1.0)
+
     def test_repository_root_swap_after_pin_is_detected_before_success(self):
         with tempfile.TemporaryDirectory() as temporary:
             parent = Path(temporary)
             root = parent / "repo"
             pinned_root = parent / "pinned-repo"
             _make_quality_repo(root)
-            original_open = os.open
+            original_validate = evaluate._validate_pinned_ancestry
             swapped = False
 
-            def swapping_open(path, flags, *args, **kwargs):
+            def swap_after_validation(ancestry):
                 nonlocal swapped
-                descriptor = original_open(path, flags, *args, **kwargs)
-                if (
-                    not swapped
-                    and kwargs.get("dir_fd") is None
-                    and Path(path) == root
-                    and flags & getattr(os, "O_DIRECTORY", 0)
-                ):
+                original_validate(ancestry)
+                if not swapped:
                     root.rename(pinned_root)
                     _make_quality_repo(root)
                     swapped = True
-                return descriptor
 
-            with patch.object(evaluate.os, "open", swapping_open):
+            with patch.object(
+                evaluate, "_validate_pinned_ancestry", swap_after_validation
+            ):
                 code, _, stderr = _run_main(
                     root, ["--quality-run-id", "quality_run"]
                 )
@@ -205,24 +318,20 @@ class QualityModeTests(unittest.TestCase):
             pinned_results = root / "pinned-results"
             outside = root / "outside-results"
             (outside / "aggregates").mkdir(parents=True)
-            original_open = os.open
+            original_validate = evaluate._validate_pinned_ancestry
             swapped = False
 
-            def swapping_open(path, flags, *args, **kwargs):
+            def swap_after_validation(ancestry):
                 nonlocal swapped
-                descriptor = original_open(path, flags, *args, **kwargs)
-                if (
-                    not swapped
-                    and kwargs.get("dir_fd") is None
-                    and Path(path) == root
-                    and flags & getattr(os, "O_DIRECTORY", 0)
-                ):
+                original_validate(ancestry)
+                if not swapped:
                     original_results.rename(pinned_results)
                     original_results.symlink_to(outside, target_is_directory=True)
                     swapped = True
-                return descriptor
 
-            with patch.object(evaluate.os, "open", swapping_open):
+            with patch.object(
+                evaluate, "_validate_pinned_ancestry", swap_after_validation
+            ):
                 code, _, stderr = _run_main(
                     root, ["--quality-run-id", "quality_run"]
                 )
@@ -550,15 +659,15 @@ class QualityModeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             _make_quality_repo(root)
-            original_read_bytes = Path.read_bytes
+            original_read = evaluate._read_regular_file_at
             reads = {"qwen25coder7b.yaml": 0, "tasks.jsonl": 0}
 
-            def tracking_read_bytes(path, *args, **kwargs):
-                if path.name in reads:
-                    reads[path.name] += 1
-                return original_read_bytes(path, *args, **kwargs)
+            def tracking_read(directory_fd, components, label):
+                if components[-1] in reads:
+                    reads[components[-1]] += 1
+                return original_read(directory_fd, components, label)
 
-            with patch.object(Path, "read_bytes", tracking_read_bytes):
+            with patch.object(evaluate, "_read_regular_file_at", tracking_read):
                 code, _, stderr = _run_main(
                     root, ["--quality-run-id", "quality_run"]
                 )
