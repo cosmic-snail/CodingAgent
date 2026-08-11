@@ -1,11 +1,11 @@
 # 交接文档 — LLM 工业控制代码生成实验（Baseline v0.1.1 已完成）
 
 > 编写日期：2026-08-07
-> 最后更新：2026-08-09
+> 最后更新：2026-08-11
 > 适用对象：接手本项目的 agent / 开发者
 > 原始计划：[`plan/llm_coding_experiment_plan_v0.md`](plan/llm_coding_experiment_plan_v0.md)
 > 当前权威路线：[`plan/llm_coding_experiment_plan_v1.md`](plan/llm_coding_experiment_plan_v1.md)
-> 当前状态：**Baseline v0.1 保持冻结；Phase 0.5 / Baseline v0.1.1 已完成，下一阶段为 v0.2。**
+> 当前状态：**Phase 0.5 / Baseline v0.1.1 已完成并合并到 `master`；Baseline v0.1 保持冻结，下一阶段为 v0.2。**
 
 ---
 
@@ -88,13 +88,13 @@ results/                     冻结基线；runs/<id>；aggregates/<id>
 - `run_all.sh` 会在 canonical `/Users/simon/CodingAgent` 拒绝执行。任何重跑或质量评估都必须在已确认完整、不含敏感凭据的一次性 worktree/副本中进行。
 - 所有质量运行必须使用新的 run ID；质量证据写入 `results/runs/<run_id>/`，聚合证据写入 `results/aggregates/<run_id>/`，两者均拒绝覆盖。
 
-以下命令仅供 disposable worktree/副本使用；严禁在 canonical `/Users/simon/CodingAgent` 执行。
+以下命令仅供 disposable worktree/副本使用；严禁在 canonical `/Users/simon/CodingAgent` 执行。`baseline_v0_1_1_r3` 是已删除的历史证据 ID；请替换成新的未使用 ID。
 
 ```bash
 # 必须先进入已确认完整的、可丢弃副本；不能是 /Users/simon/CodingAgent。
 cd /path/to/disposable-verified-copy
 ./run_all.sh                    # 默认：generate → compile → test → evaluate，会改写副本
-./run_all.sh --quality --run-id baseline_v0_1_1_r3  # 不重新生成；发布版本化质量/聚合证据
+./run_all.sh --quality --run-id <new_unique_run_id> # 不重新生成；发布版本化质量/聚合证据
 PYTHON_BIN=/Users/simon/miniforge3/bin/python ./run_all.sh --quality --run-id <new_run_id>
 ```
 
@@ -106,7 +106,11 @@ PYTHON_BIN=/Users/simon/miniforge3/bin/python ./run_all.sh --quality --run-id <n
 
 `WarningFree@1` 只检查模型生成的 `code.c`，不把自动生成 harness 的告警归因给模型。`SanitizerPass@1` 的分母只包括本机 sanitizer probe 成功后实际执行的任务。严格告警或 sanitizer finding 不会回写 Compile@1。
 
-最终证据为 `results/runs/baseline_v0_1_1_r3/` 与 `results/aggregates/baseline_v0_1_1_r3/`。后者的 `inputs/baseline/` 自包含聚合时实际读取的 24 份 baseline 输入字节，并由 `provenance.json` 的 source path、snapshot path、SHA-256 三元组逐项绑定。旧 `baseline_v0_1_1` 与 `baseline_v0_1_1_r2` 只保留作历史记录，不再作为最终证据，也不得覆盖。
+历史最终运行 `baseline_v0_1_1_r3` 曾在 Phase 0.5 分支上通过：12/12 编译、12/12 功能、73/73 cases、WarningFree 12/12、SanitizerPass 12/12，五项指标均为 1.0；其质量与聚合提交均为 `92bb1da`，aggregate 文件清单 SHA-256 为 `a6459fb64ed3c05102939c23e55638406c1d4b6034ad3875cb8c5066ce53c6df`。
+
+**重要：**`baseline_v0_1_1_r3` 的 `results/runs/` 与 `results/aggregates/` 是 ignored disposable-worktree artifact，已在 2026-08-11 的分支清理中删除，不能假定它仍存在于 canonical workspace，也不得尝试覆盖或复用该 run ID。若需要可访问的质量证据，先在新的、干净的 disposable worktree 中使用一个全新的 run ID 重跑；aggregate 会把 24 份实际 baseline 输入快照写入 `inputs/baseline/`，并在 `provenance.json` 中以 source path、snapshot path、SHA-256 三元组绑定。
+
+合并记录：Phase 0.5 合并提交为 `73660cb`；随后 `5b3a542` 修正了 `run_all.sh` 测试，使正常 pipeline 测试在 disposable 临时目录执行，同时保留 canonical 拒绝测试。当前 `master` 的完整测试为 144/144 通过。面向使用者的说明见 [`docs/phase-0-5-completion-report.md`](docs/phase-0-5-completion-report.md)。
 
 ## 6. 踩坑记录（务必先读，避免重复踩）
 
@@ -133,6 +137,13 @@ PYTHON_BIN=/Users/simon/miniforge3/bin/python ./run_all.sh --quality --run-id <n
 2. 实现 scan harness，保证同 trace 保存状态、不同 trace 隔离状态，并逐 scan 比对。
 3. 用 3 个试点验证基础设施：状态保持、安全互锁、scan counter 伪时序；明确覆盖 N-1、N 与 reset 边界。
 4. 试点退出门槛通过后，才扩展到 30 个 IndustrialControlBench-C 任务。
+
+### 已完成合并后的接手顺序
+
+1. 先阅读 [`docs/phase-0-5-completion-report.md`](docs/phase-0-5-completion-report.md) 与当前 v1 路线，确认本阶段只完成了评测加固，不是工业 trace 实验。
+2. 不要在 canonical workspace 运行 `run_all.sh`；默认通道和质量通道都会拒绝执行。
+3. 仅在确实需要新质量证据时创建 disposable worktree，确认 `git status --short` 为空，再用全新的 run ID 执行 `./run_all.sh --quality --run-id <id>`。
+4. 开始 v0.2 前，先写独立实施计划；不要把普通 C 风格重写、完整 MISRA 或沙箱强化混入 v0.2 试点。
 
 普通 C 模型输出的风格重写、完整 MISRA 合规和通用 lint 规则调优不属于 v0.2 前置条件。
 
