@@ -1,9 +1,11 @@
-# 交接文档 — LLM 工业控制代码生成实验（Phase 0 完成）
+# 交接文档 — LLM 工业控制代码生成实验（Baseline v0.1.1 已完成）
 
 > 编写日期：2026-08-07
+> 最后更新：2026-08-09
 > 适用对象：接手本项目的 agent / 开发者
-> 配套计划：[`plan/llm_coding_experiment_plan_v0.md`](plan/llm_coding_experiment_plan_v0.md)（权威路线图）
-> 上一阶段交接要点：**Phase 0（通用 C 代码生成 Pipeline）已全部完成并验证**，下一步是 Phase 1（工业控制 Benchmark）。
+> 原始计划：[`plan/llm_coding_experiment_plan_v0.md`](plan/llm_coding_experiment_plan_v0.md)
+> 当前权威路线：[`plan/llm_coding_experiment_plan_v1.md`](plan/llm_coding_experiment_plan_v1.md)
+> 当前状态：**Baseline v0.1 保持冻结；Phase 0.5 / Baseline v0.1.1 已完成，下一阶段为 v0.2。**
 
 ---
 
@@ -14,7 +16,8 @@
 研究路线：
 
 ```
-通用 C 代码生成 (Phase 0 ✅) → C 工业控制任务 (Phase 1) → C/ST 双语言对比 (Phase 2)
+通用 C 代码生成 (Phase 0 ✅) → 评测加固前置阶段 (Phase 0.5 / Baseline v0.1.1) → C 工业控制任务 (Phase 1)
+→ C/ST 双语言对比 (Phase 2)
 → 真实 PLC 时序语义 (Phase 3) → 编译/验证反馈修复 (Phase 4/5)
 ```
 
@@ -33,7 +36,7 @@
   - `llm`：transformers 5.14.1 + bitsandbytes（备用，计划原案的 transformers 方案）
 - 模型权重：`~/models/Qwen2.5-Coder-7B-Instruct`（原始权重 15GB，4 个 safetensors 分片）
 
-## 3. 远程推理服务（运行中 ✅）
+## 3. 远程推理服务（最后验证：2026-08-09；当前状态以健康检查为准）
 
 - **地址**：`http://REMOTE_VLLM_HOST:8000/v1`（OpenAI 兼容 API）
 - **模型名**：`qwen2.5-coder-7b-instruct`（served-model-name）
@@ -65,10 +68,12 @@ src/generate.py              批量调用 vLLM API，产出 generated/<id>/{prom
 src/extract_code.py          ```c 代码块提取（三层回退）
 src/compile_c.py             剥离模型多余 main → 生成 harness.c → gcc 编译 → compile.json
 src/run_tests.py             运行 test_bin，逐行比对 stdout，分类 pass/wrong_answer/runtime_error/timeout
-src/evaluate.py              Compile@1 / Functional@1 / TestPassRate → results.csv + summary.json
-run_all.sh                   一键全流程
+src/evaluate.py              基线汇总；或按 run ID 发布基线 + 质量聚合
+src/quality_c.py             模型代码 strict warnings + ASan/UBSan 独立通道
+src/run_context.py           run ID、Git/配置/任务/编译器 provenance 与原子发布
+run_all.sh                   默认四步基线通道；--quality 运行独立质量通道
 generated/                   （gitignore）模型输出与编译产物
-results/                     （gitignore）评测结果
+results/                     冻结基线；runs/<id>；aggregates/<id>
 ```
 
 **任务 JSONL 字段**：`id` / `category` / `language` / `title` / `description`（自然语言需求，含前置条件）/ `signature`（C 签名）/ `result_format`（printf 格式，如 `%d`）/ `tests`（`{call, expected, setup?}`，call 是 C 表达式，setup 是 case 内前置声明）。
@@ -77,19 +82,31 @@ results/                     （gitignore）评测结果
 
 ## 5. 运行手册
 
+### 冻结基线证据保护（强制）
+
+- 不得在冻结基线的 `generated/` 或 `results/` 中原位重新生成或重跑；`--force` 会破坏性覆盖基线证据。
+- `run_all.sh` 会在 canonical `/Users/simon/CodingAgent` 拒绝执行。任何重跑或质量评估都必须在已确认完整、不含敏感凭据的一次性 worktree/副本中进行。
+- 所有质量运行必须使用新的 run ID；质量证据写入 `results/runs/<run_id>/`，聚合证据写入 `results/aggregates/<run_id>/`，两者均拒绝覆盖。
+
+以下命令仅供 disposable worktree/副本使用；严禁在 canonical `/Users/simon/CodingAgent` 执行。
+
 ```bash
-cd /Users/simon/CodingAgent
-./run_all.sh                    # 一键：generate → compile → test → evaluate
-python3 src/generate.py --task c001_max_of --force   # 单任务重生成
-python3 src/generate.py --force                      # 全量重新生成（prompt/数据变化后必须）
-python3 src/compile_c.py && python3 src/run_tests.py && python3 src/evaluate.py
+# 必须先进入已确认完整的、可丢弃副本；不能是 /Users/simon/CodingAgent。
+cd /path/to/disposable-verified-copy
+./run_all.sh                    # 默认：generate → compile → test → evaluate，会改写副本
+./run_all.sh --quality --run-id baseline_v0_1_1_r3  # 不重新生成；发布版本化质量/聚合证据
+PYTHON_BIN=/Users/simon/miniforge3/bin/python ./run_all.sh --quality --run-id <new_run_id>
 ```
 
-指标（当前基线，2026-08-07，greedy 一次生成）：
+指标（Baseline v0.1.1；原始生成仍为 2026-08-07 greedy 一次生成）：
 
-| Compile@1 | Functional@1 | TestPassRate |
-|---|---|---|
-| 12/12 = 1.0000 | 12/12 = 1.0000 | 73/73 = 1.0000 |
+| Compile@1 | Functional@1 | TestPassRate | WarningFree@1 | SanitizerPass@1 |
+|---|---|---|---|---|
+| 12/12 = 1.0000 | 12/12 = 1.0000 | 73/73 = 1.0000 | 12/12 = 1.0000 | 12/12 = 1.0000 |
+
+`WarningFree@1` 只检查模型生成的 `code.c`，不把自动生成 harness 的告警归因给模型。`SanitizerPass@1` 的分母只包括本机 sanitizer probe 成功后实际执行的任务。严格告警或 sanitizer finding 不会回写 Compile@1。
+
+最终证据为 `results/runs/baseline_v0_1_1_r3/` 与 `results/aggregates/baseline_v0_1_1_r3/`。后者的 `inputs/baseline/` 自包含聚合时实际读取的 24 份 baseline 输入字节，并由 `provenance.json` 的 source path、snapshot path、SHA-256 三元组逐项绑定。旧 `baseline_v0_1_1` 与 `baseline_v0_1_1_r2` 只保留作历史记录，不再作为最终证据，也不得覆盖。
 
 ## 6. 踩坑记录（务必先读，避免重复踩）
 
@@ -108,31 +125,40 @@ python3 src/compile_c.py && python3 src/run_tests.py && python3 src/evaluate.py
 - result_format 与签名返回类型匹配（当前仅支持 `%d` 单值输出）
 - 期望值必须与 description 逐字核对
 
-## 8. 下一步工作（按计划 §18 顺序）
+## 8. 下一步工作（Baseline v0.2）
 
-1. **Step 5：30 个 C Industrial Control Tasks**（计划 §5/§6）——三类各 ~10 个：
-   - Basic Control（Start/Stop、Latch、Set/Reset、Alarm、Threshold…）
-   - Industrial Logic（Forward/Reverse 互锁、Pump、Tank Filling、Conveyor…）
-   - Temporal-Like（scan counter 模拟：delayed start/stop、debounce、watchdog、pulse…）
-   - 统一接口 `void plc_scan(State *state, bool inputs..., bool *outputs...)`，每调用一次 = 一个 scan cycle
-2. **Step 6：Input Trace Testing**（计划 §7）——多周期输入序列 → 期望输出序列，**需要先扩展 harness**：目前按行比对只支持无状态函数；trace 测试需要 (a) 支持结构体状态参数 (b) setup 执行多周期循环 (c) 输出序列按周期解析。建议在 run_tests.py 增加 trace 模式（每周期输出一行，逐行比对 + safety property 检查）。
-3. 之后：Step 7 ST 迁移（同一批任务换 ST 后端）、Step 8 C vs ST 对比分析；prompt 策略实验（P0-P3，计划 §14）随时可并行。
+先创建独立 v0.2 实施计划，再按以下顺序推进：
+
+1. 定义可验证的工业控制 trace schema。
+2. 实现 scan harness，保证同 trace 保存状态、不同 trace 隔离状态，并逐 scan 比对。
+3. 用 3 个试点验证基础设施：状态保持、安全互锁、scan counter 伪时序；明确覆盖 N-1、N 与 reset 边界。
+4. 试点退出门槛通过后，才扩展到 30 个 IndustrialControlBench-C 任务。
+
+普通 C 模型输出的风格重写、完整 MISRA 合规和通用 lint 规则调优不属于 v0.2 前置条件。
 
 ## 9. 已知限制
 
-- 错误分类的 timeout 路径未实测（逻辑简单，subprocess.TimeoutExpired）
-- 无单元测试（tests/ 目录空）——evaluate 指标计算、extract 逻辑建议补测
 - harness 不支持结构体/多返回值/字符串输出（trace 测试前必须扩展）
 - 远程服务是 nohup 后台进程，机器重启后需手动重启（命令见 §3）
 - git 仓库只有本机一份，无 remote
+- 质量评估器**不是完整安全沙箱**。它提供临时工作目录、最小环境、资源限制和进程组清理，但没有 filesystem/network isolation；只能运行固定、已审阅语料，且 disposable workspace 内不得含敏感凭据。
+- 完整 filesystem/network/container isolation 是后续独立子项目，不是 Baseline v0.1.1 已实现能力。
+- ASan/UBSan 可用性依赖本机编译器与运行时；元数据中的 structured probe 决定 `SanitizerPass@1` 是否有有效分母。
+- Immutable aggregate 发布要求 macOS `renameatx_np(RENAME_EXCL)` 或 Linux `renameat2(RENAME_NOREPLACE)`；缺少原子 no-replace 原语的平台会失败关闭。
+- 尚无工业 trace schema、scan harness 或工业控制试点，这些属于 v0.2。
 
 ## 10. 交接验证清单
 
 新 agent 接手后依次执行：
 
 ```bash
-curl -s http://REMOTE_VLLM_HOST:8000/v1/models        # 服务存活
 cd /Users/simon/CodingAgent
-./run_all.sh                                        # 全流程可复现（结果应与 §5 基线一致）
-git log --oneline                                   # 应见 4 个提交
+curl -s http://REMOTE_VLLM_HOST:8000/v1/models        # 只读：服务健康检查
+find generated -name code.c -type f | wc -l          # 只读：应为 12
+sed -n '1,160p' results/summary.json                 # 只读：确认 12 tasks、73/73 cases、三项指标均为 1.0
+git log --oneline -n 12                              # 只读：检查近期历史或定位已知 baseline 提交
+
+# 确定性回归测试在 disposable worktree 中执行，不访问远程模型
+cd /path/to/disposable-worktree
+/Users/simon/miniforge3/bin/python -m unittest discover -s tests -v
 ```

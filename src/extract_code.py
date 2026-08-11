@@ -8,7 +8,7 @@ Strategy (in order):
 import re
 import sys
 
-FENCE_RE = re.compile(r"```([a-zA-Z]*)\n(.*?)```", re.DOTALL)
+FENCE_RE = re.compile(r"```([a-zA-Z]*)\r?\n(.*?)```", re.DOTALL)
 
 
 def extract_c_code(text: str) -> str:
