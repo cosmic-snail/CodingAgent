@@ -12,6 +12,8 @@ SCRIPT = ROOT / "run_all.sh"
 class RunAllTests(unittest.TestCase):
     def _run(self, *arguments: str):
         with tempfile.TemporaryDirectory() as directory:
+            project_root = Path(directory) / "disposable-project"
+            project_root.mkdir()
             log = Path(directory) / "python.log"
             fake_python = Path(directory) / "python"
             fake_python.write_text(
@@ -27,8 +29,15 @@ class RunAllTests(unittest.TestCase):
                 {"PYTHON_BIN": str(fake_python), "RUN_ALL_TEST_LOG": str(log)}
             )
             completed = subprocess.run(
-                ["bash", str(SCRIPT), *arguments],
-                cwd=ROOT,
+                [
+                    "bash",
+                    "-c",
+                    'source "$1"; project_root="$2"; shift 2; run_pipeline "$project_root" "$@"',
+                    "bash",
+                    str(SCRIPT),
+                    str(project_root),
+                    *arguments,
+                ],
                 env=environment,
                 text=True,
                 capture_output=True,
