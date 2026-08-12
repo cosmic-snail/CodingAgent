@@ -185,9 +185,7 @@ def _target(data: Any) -> _InventoryTarget:
     if kind not in _ROLES:
         raise SchemaError("target.kind must be a supported role")
     endpoint = data["endpoint"]
-    parsed = urlparse(endpoint) if isinstance(endpoint, str) else None
-    if not parsed or parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        raise SchemaError("target.endpoint must be an http(s) endpoint")
+    _endpoint_scheme(endpoint)
     options = data["options"]
     try:
         options = _frozen_json(_plain_json(options), "target.options")
@@ -267,7 +265,7 @@ class TargetRegistry:
         capabilities = _target_call(target, "capabilities", target_id)
         if not isinstance(report, HealthReport) or not report.healthy:
             raise SchemaError(f"target {target_id} is unhealthy")
-        scheme = urlparse(endpoint if isinstance(endpoint, str) else "").scheme
+        scheme = _endpoint_scheme(endpoint)
         if report.protocol != scheme:
             raise SchemaError(f"target {target_id} health protocol does not match endpoint")
         if not isinstance(capabilities, CapabilityManifest) or not capabilities.current or not self._requirements[role].satisfied_by(capabilities):
@@ -282,7 +280,7 @@ class TargetRegistry:
             sealed_options = _frozen_json(_plain_json(options), "target.options")
         except (SchemaError, TypeError, ValueError) as exc:
             raise SchemaError(f"target {target_id} has invalid options") from exc
-        return TargetBinding(role, target.target_id, target_kind, endpoint, sealed_options, capabilities, bundle, receipt)
+        return TargetBinding(role, target_id, target_kind, endpoint, sealed_options, capabilities, bundle, receipt)
 
 
 def _target_attribute(target: object, name: str, operation: str) -> Any:
@@ -304,6 +302,19 @@ def _target_call(target: ExecutionTarget, name: str, target_id: str, *args: Any)
         raise
     except Exception as exc:
         raise SchemaError(f"target {target_id} preflight {name} failed") from exc
+
+
+def _endpoint_scheme(endpoint: Any) -> str:
+    if not isinstance(endpoint, str):
+        raise SchemaError("target.endpoint must be an http(s) endpoint")
+    try:
+        parsed = urlparse(endpoint)
+        hostname = parsed.hostname
+    except ValueError as exc:
+        raise SchemaError("target.endpoint must be an http(s) endpoint") from exc
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc or not hostname or "@" in parsed.netloc:
+        raise SchemaError("target.endpoint must be an http(s) endpoint without userinfo")
+    return parsed.scheme
 
 
 def _contains_raw_secret(value: Any, key: str = "") -> bool:

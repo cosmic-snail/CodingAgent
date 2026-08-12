@@ -117,6 +117,46 @@ class KernelTargetTests(unittest.TestCase):
         with self.assertRaises(SchemaError):
             registry.preflight(type(self.spec).from_dict(spec))
 
+    def test_preflight_rejects_runtime_target_identity_and_endpoint_failures(self):
+        class RuntimeTarget:
+            target_kind = "generation"
+            options = {}
+            bundle = DeploymentBundle("sha256:" + "3" * 64)
+
+            def __init__(self, endpoint, explode_id=False):
+                self._endpoint = endpoint
+                self._explode_id = explode_id
+                self._id_reads = 0
+
+            @property
+            def target_id(self):
+                self._id_reads += 1
+                if self._explode_id and self._id_reads > 1:
+                    raise RuntimeError("identity failure")
+                return "runtime-target"
+
+            @property
+            def endpoint(self):
+                return self._endpoint
+
+            def capabilities(self):
+                return CapabilityManifest("linux", frozenset({"asan", "verified_no_network"}), "v1")
+
+            def health(self):
+                return HealthReport(True, "https")
+
+            def prepare(self, bundle):
+                return DeploymentReceipt(bundle.digest)
+
+        spec = self.spec.to_dict()
+        spec["targets"] = dict(spec["targets"])
+        spec["targets"]["generation"] = "runtime-target"
+        for target in (RuntimeTarget("https://target.example/generate", True), RuntimeTarget("file:///tmp/target"), RuntimeTarget("ftp://target.example"), RuntimeTarget("bare-target"), RuntimeTarget("https://token@target.example")):
+            with self.subTest(endpoint=target.endpoint):
+                registry = TargetRegistry((target,))
+                with self.assertRaises(SchemaError):
+                    registry.preflight(type(self.spec).from_dict(spec))
+
         class HealthExplodingTarget:
             target_id = "health-exploding"
             target_kind = "generation"
