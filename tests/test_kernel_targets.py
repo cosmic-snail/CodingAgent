@@ -60,6 +60,15 @@ class KernelTargetTests(unittest.TestCase):
         candidate = Candidate.create("task-1", "v1", "model-1", "sha256:" + "f" * 64, {}, 1, b"answer", {})
         self.assertEqual(candidate.candidate_id, candidate.identity)
 
+    def test_inventory_rejects_invalid_endpoint_ports(self):
+        source = (FIXTURES / "inventory-a.yaml").read_text()
+        with tempfile.TemporaryDirectory() as directory:
+            for port in ("bad", "99999"):
+                path = Path(directory) / f"inventory-{port}.yaml"
+                path.write_text(source.replace("https://a.example/generate", f"https://example.com:{port}", 1))
+                with self.subTest(port=port), self.assertRaises(SchemaError):
+                    TargetRegistry.from_inventory(path)
+
     def test_rejects_unknown_role_mismatch_and_unhealthy_or_stale_targets(self):
         registry = TargetRegistry.from_inventory(FIXTURES / "inventory-a.yaml")
         for target_id in ("unknown", "evaluation_current", "generation_stale", "generation_down", "generation_wrong_receipt"):
@@ -123,9 +132,10 @@ class KernelTargetTests(unittest.TestCase):
             options = {}
             bundle = DeploymentBundle("sha256:" + "3" * 64)
 
-            def __init__(self, endpoint, explode_id=False):
+            def __init__(self, endpoint, explode_id=False, target_id="runtime-target"):
                 self._endpoint = endpoint
                 self._explode_id = explode_id
+                self._target_id = target_id
                 self._id_reads = 0
 
             @property
@@ -133,7 +143,7 @@ class KernelTargetTests(unittest.TestCase):
                 self._id_reads += 1
                 if self._explode_id and self._id_reads > 1:
                     raise RuntimeError("identity failure")
-                return "runtime-target"
+                return self._target_id
 
             @property
             def endpoint(self):
@@ -151,11 +161,18 @@ class KernelTargetTests(unittest.TestCase):
         spec = self.spec.to_dict()
         spec["targets"] = dict(spec["targets"])
         spec["targets"]["generation"] = "runtime-target"
-        for target in (RuntimeTarget("https://target.example/generate", True), RuntimeTarget("file:///tmp/target"), RuntimeTarget("ftp://target.example"), RuntimeTarget("bare-target"), RuntimeTarget("https://token@target.example")):
+        for target in (RuntimeTarget("file:///tmp/target"), RuntimeTarget("ftp://target.example"), RuntimeTarget("bare-target"), RuntimeTarget("https://token@target.example"), RuntimeTarget("https://target.example:bad"), RuntimeTarget("https://target.example:99999")):
             with self.subTest(endpoint=target.endpoint):
-                registry = TargetRegistry((target,))
+                evaluation = RuntimeTarget("https://target.example", target_id="evaluation_current")
+                evaluation.target_kind = "evaluation"
+                registry = TargetRegistry((target, evaluation))
                 with self.assertRaises(SchemaError):
                     registry.preflight(type(self.spec).from_dict(spec))
+
+        evaluation = RuntimeTarget("https://target.example:8443", target_id="evaluation_current")
+        evaluation.target_kind = "evaluation"
+        registry = TargetRegistry((RuntimeTarget("https://target.example:8443"), evaluation))
+        self.assertEqual(registry.preflight(type(self.spec).from_dict(spec)).generation.endpoint, "https://target.example:8443")
 
         class HealthExplodingTarget:
             target_id = "health-exploding"
