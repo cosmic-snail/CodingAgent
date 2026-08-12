@@ -1,10 +1,12 @@
 # LLM Industrial Code Generation — Baseline v0.1.1
 
 大语言模型工业控制代码生成实验。
-当前执行路线：[`plan/llm_coding_experiment_plan_v1.md`](plan/llm_coding_experiment_plan_v1.md)；原始研究方案：[`plan/llm_coding_experiment_plan_v0.md`](plan/llm_coding_experiment_plan_v0.md)。
+当前实施计划：[`docs/superpowers/plans/2026-08-12-portable-experiment-kernel.md`](docs/superpowers/plans/2026-08-12-portable-experiment-kernel.md)；长期研究路线：[`plan/llm_coding_experiment_plan_v1.md`](plan/llm_coding_experiment_plan_v1.md)；原始研究方案：[`plan/llm_coding_experiment_plan_v0.md`](plan/llm_coding_experiment_plan_v0.md)。
 已冻结基线：**Phase 0 / Baseline v0.1**。Phase 0.5 / Baseline v0.1.1 已在不修改模型原始输出和历史基线指标的前提下，补齐任务契约、评测器测试、严格告警、ASan/UBSan 与可追溯运行记录。
 
 ## 架构
+
+### 当前 Baseline v0.1.1
 
 ```
 Natural Language Task (data/general_c/tasks.jsonl)
@@ -23,6 +25,127 @@ src/evaluate.py ──→ results/results.csv + results/summary.json（冻结基
                     └── src/evaluate.py --quality-run-id
                             ──→ results/aggregates/<run_id>/
 ```
+
+### 目标：可迁移实验内核
+
+`ExperimentSpec` 是一次实验的声明式入口：它选择任务、领域规则、生成/评测/训练计划和逻辑 Target，但不写死主机、IP、用户目录或云厂商。实际连接信息由独立 deployment inventory 提供。
+
+```mermaid
+flowchart TD
+    U[研究者编写 ExperimentSpec]
+    U --> V[1. 校验实验配置]
+    V --> T[加载 TaskSpec]
+    V --> D[加载 DomainProfile]
+    V --> C[检查各 Target 能力]
+    C -->|能力不足| X[启动前失败<br/>不产生不完整实验]
+    C -->|检查通过| O[Experiment Orchestrator]
+
+    O --> G[2. 代码生成]
+    subgraph GT["GenerationTarget：本机、远程推理服务器或云端"]
+        G --> CA[Candidate<br/>源码、模型参数、提示词、种子]
+    end
+
+    CA --> E[3. 运行评价工具]
+    subgraph ET["EvaluationTarget：本机、远程 Linux 或云端"]
+        E --> E1[编译]
+        E1 --> E2[功能测试]
+        E2 --> E3[Sanitizer / Static / 领域 Oracle]
+        E3 --> EV[ExecutionEvidence]
+    end
+
+    EV --> S[DomainProfile<br/>派生 SignalVector]
+    S --> Q{是否启用训练?}
+    Q -->|否| A[聚合指标]
+    Q -->|是| W[RewardPolicy<br/>计算训练奖励]
+    W --> L[4. 训练循环]
+
+    subgraph TT["TrainingTarget：远程 GPU 或云 GPU"]
+        L --> CK[Checkpoint]
+    end
+
+    CK --> H[5. 保留测试集独立推理]
+    H --> G2[GenerationTarget]
+    G2 --> E5[EvaluationTarget]
+    E5 --> HE[Held-out Evidence]
+    HE --> A
+    A --> M[生成不可变 RunManifest]
+    M --> R[发布实验结果]
+```
+
+```mermaid
+classDiagram
+    class ExperimentSpec {
+        +experiment_id
+        +domain_profile
+        +task_release
+        +generation_plan
+        +evaluation_plan
+        +training_plan
+        +target_bindings
+        +data_splits
+    }
+    class ExperimentOrchestrator {
+        +validate()
+        +prepareTargets()
+        +generate()
+        +evaluate()
+        +train()
+        +evaluateCheckpoint()
+        +publish()
+    }
+    class TaskSpec
+    class DomainProfile {
+        <<interface>>
+        +validateTask()
+        +buildOracles()
+        +deriveSignals()
+        +metricPolicy()
+    }
+    class GeneralCProfile
+    class SafeCProfile
+    class IndustrialControlCProfile {
+        <<future plugin>>
+    }
+    class ExecutionTarget {
+        <<interface>>
+        +capabilities()
+        +prepare()
+        +health()
+    }
+    class GenerationTarget
+    class EvaluationTarget
+    class TrainingTarget
+    class CapabilityManifest
+    class Candidate
+    class ExecutionEvidence
+    class SignalVector
+    class RewardPolicy
+    class TrainerAdapter
+    class RunManifest
+
+    ExperimentSpec --> ExperimentOrchestrator : 驱动
+    ExperimentSpec --> TaskSpec : 选择
+    ExperimentSpec --> DomainProfile : 选择
+    ExperimentSpec --> ExecutionTarget : 绑定
+    DomainProfile <|.. GeneralCProfile
+    DomainProfile <|.. SafeCProfile
+    DomainProfile <|.. IndustrialControlCProfile
+    ExecutionTarget <|.. GenerationTarget
+    ExecutionTarget <|.. EvaluationTarget
+    ExecutionTarget <|.. TrainingTarget
+    ExecutionTarget --> CapabilityManifest : 声明能力
+    ExperimentOrchestrator --> Candidate : 生成
+    Candidate --> ExecutionEvidence : 被评测
+    DomainProfile --> SignalVector : 从证据派生
+    ExecutionEvidence --> SignalVector
+    SignalVector --> RewardPolicy : 可选训练输入
+    RewardPolicy --> TrainerAdapter
+    TrainerAdapter --> TrainingTarget
+    ExperimentOrchestrator --> RunManifest : 发布
+    ExecutionEvidence --> RunManifest : 固化
+```
+
+正式设计见 [`docs/superpowers/specs/2026-08-12-portable-experiment-kernel-design.md`](docs/superpowers/specs/2026-08-12-portable-experiment-kernel-design.md)，实施顺序见 [`docs/superpowers/plans/2026-08-12-portable-experiment-kernel.md`](docs/superpowers/plans/2026-08-12-portable-experiment-kernel.md)。SafeC 和未来工业控制 C 都作为 `DomainProfile` 复用这套内核。
 
 ## 环境
 
@@ -99,4 +222,4 @@ logs/            日志
 
 ## 下一步
 
-Baseline v0.2 将单独规划并按顺序完成：工业 trace schema、scan harness、3 个试点任务（状态保持、安全互锁、scan counter 时序），通过后才扩展任务规模。本阶段不对普通 C 模型输出做人工风格优化，也不引入完整 MISRA 合规门禁。
+先实现可迁移公共实验内核并通过 `general_c/v1` 冻结语义和 Target 迁移验收；随后执行 SafeC E0。工业控制 Baseline v0.2 的空间继续保留，届时以 `industrial_control_c/v1` profile 实现 trace schema、scan harness 和 3 个试点任务（状态保持、安全互锁、scan counter 时序），通过后才扩展规模。本阶段不对普通 C 模型输出做人工风格优化，也不引入完整 MISRA 合规门禁。

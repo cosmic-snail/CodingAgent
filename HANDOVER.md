@@ -1,11 +1,14 @@
 # 交接文档 — LLM 工业控制代码生成实验（Baseline v0.1.1 已完成）
 
 > 编写日期：2026-08-07
-> 最后更新：2026-08-11
+> 最后更新：2026-08-12
 > 适用对象：接手本项目的 agent / 开发者
 > 原始计划：[`plan/llm_coding_experiment_plan_v0.md`](plan/llm_coding_experiment_plan_v0.md)
 > 当前权威路线：[`plan/llm_coding_experiment_plan_v1.md`](plan/llm_coding_experiment_plan_v1.md)
-> 当前状态：**Phase 0.5 / Baseline v0.1.1 已完成并合并到 `master`；Baseline v0.1 保持冻结，下一阶段为 v0.2。**
+> 当前状态：**Phase 0.5 / Baseline v0.1.1 已完成；下一实施阶段改为可迁移公共实验内核，随后 SafeC E0，工业控制 v0.2 保留为同一内核上的后续 DomainProfile。**
+> 已批准架构：[`docs/superpowers/specs/2026-08-12-portable-experiment-kernel-design.md`](docs/superpowers/specs/2026-08-12-portable-experiment-kernel-design.md)
+> 当前实施计划：[`docs/superpowers/plans/2026-08-12-portable-experiment-kernel.md`](docs/superpowers/plans/2026-08-12-portable-experiment-kernel.md)
+> SafeC 后继计划：[`docs/superpowers/plans/2026-08-12-c-algosafe-e0-e1.md`](docs/superpowers/plans/2026-08-12-c-algosafe-e0-e1.md)
 
 ---
 
@@ -129,21 +132,31 @@ PYTHON_BIN=/Users/simon/miniforge3/bin/python ./run_all.sh --quality --run-id <n
 - result_format 与签名返回类型匹配（当前仅支持 `%d` 单值输出）
 - 期望值必须与 description 逐字核对
 
-## 8. 下一步工作（Baseline v0.2）
+## 8. 下一步工作（公共实验内核 → SafeC E0 → Baseline v0.2）
 
-先创建独立 v0.2 实施计划，再按以下顺序推进：
+### 当前接手顺序
+
+1. 先执行可迁移公共实验内核计划：`ExperimentSpec → DomainProfile → Generation/Evaluation/Training Target → Evidence/Signal → RunManifest`。
+2. 用 `general_c/v1` 兼容适配验证冻结 Baseline 语义；远程地址、SSH 用户、目录和云实例只进入 deployment inventory。
+3. 运行 Target 迁移验收：只替换 inventory，ExperimentSpec、TaskSpec、Candidate 与指标逻辑保持不变。
+4. 公共内核完成后执行 SafeC E0；SafeC 只新增 profile、任务与 oracle，不复制生成、远程执行、训练或发布逻辑。
+5. 工业控制 v0.2 仍按下列顺序实施，作为 `industrial_control_c/v1` profile 接入公共内核。
+
+### 工业控制 v0.2 预留路线
+
+到达该阶段时先创建独立 v0.2 实施计划，再按以下顺序推进：
 
 1. 定义可验证的工业控制 trace schema。
 2. 实现 scan harness，保证同 trace 保存状态、不同 trace 隔离状态，并逐 scan 比对。
 3. 用 3 个试点验证基础设施：状态保持、安全互锁、scan counter 伪时序；明确覆盖 N-1、N 与 reset 边界。
 4. 试点退出门槛通过后，才扩展到 30 个 IndustrialControlBench-C 任务。
 
-### 已完成合并后的接手顺序
+### Baseline 维护约束
 
 1. 先阅读 [`docs/phase-0-5-completion-report.md`](docs/phase-0-5-completion-report.md) 与当前 v1 路线，确认本阶段只完成了评测加固，不是工业 trace 实验。
 2. 不要在 canonical workspace 运行 `run_all.sh`；默认通道和质量通道都会拒绝执行。
 3. 仅在确实需要新质量证据时创建 disposable worktree，确认 `git status --short` 为空，再用全新的 run ID 执行 `./run_all.sh --quality --run-id <id>`。
-4. 开始 v0.2 前，先写独立实施计划；不要把普通 C 风格重写、完整 MISRA 或沙箱强化混入 v0.2 试点。
+4. 不要把普通 C 风格重写、完整 MISRA 或未验证的安全声明混入公共内核、SafeC E0 或 v0.2 试点。
 
 普通 C 模型输出的风格重写、完整 MISRA 合规和通用 lint 规则调优不属于 v0.2 前置条件。
 

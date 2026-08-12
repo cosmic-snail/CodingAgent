@@ -10,6 +10,8 @@
 
 **Required reading:** [`docs/safe-c-proposal-framework-gap-2026-08-12.md`](../../safe-c-proposal-framework-gap-2026-08-12.md). It contains the local implementation index, remote inventory, primary-source novelty audit and open-source framework decisions.
 
+**Required predecessor:** Complete [`2026-08-12-portable-experiment-kernel.md`](2026-08-12-portable-experiment-kernel.md) first. SafeC is a `DomainProfile` and must reuse the public `ExperimentSpec`, `Candidate`, `ExecutionEvidence`, `SignalVector`, Target, artifact and orchestration contracts; it must not create a second SafeC-only pipeline.
+
 ---
 
 ## Fixed scope and estimand
@@ -64,10 +66,7 @@ configs/safec/static-cert-c-v1.yaml
 data/c_algosafe/v1/tasks.jsonl
 data/c_algosafe/v1/<task-id>/{functional,security,fuzz}.c
 data/c_algosafe/v1/<task-id>/mutants/
-src/safec/contracts.py
-src/safec/candidate_store.py
-src/safec/ledger.py
-src/safec/generation.py
+src/safec/profile.py
 src/safec/executor.py
 src/safec/static_analysis.py
 src/safec/sandbox.py
@@ -81,45 +80,18 @@ tests/test_safec_*.py
 docs/safec/{architecture.md,pilot-audit.md,e0-results.md,benchmark-card.md}
 ```
 
-### Task 1: Freeze framework-independent contracts
+### Task 1: Add the SafeC domain contract on the public kernel
 
-**Files:** Create `src/safec/__init__.py`, `src/safec/contracts.py`, `tests/test_safec_contracts.py`, `docs/safec/architecture.md`; modify `src/utils.py` only for a shared strict JSONL reader.
+**Files:** Create `src/safec/__init__.py`, `src/safec/profile.py`, `tests/test_safec_profile.py`, `docs/safec/architecture.md`; extend public contracts only when a requirement is demonstrably cross-domain.
 
-- [ ] Write RED tests for exact-version parsing, unknown fields, safe relative paths, digest validation and all three failure classes.
-- [ ] Require these immutable dataclasses and JSON encodings:
-
-```python
-@dataclass(frozen=True)
-class Candidate:
-    candidate_id: str
-    task_digest: str
-    model_id: str
-    model_revision: str
-    sample_index: int
-    prompt_digest: str
-    sampling: tuple[tuple[str, str | int | float], ...]
-    raw_response_sha256: str
-    source_sha256: str
-
-class StageStatus(str, Enum):
-    PASS = "pass"
-    FAIL = "fail"
-    SKIPPED = "skipped"
-    UNAVAILABLE = "unavailable"
-    ORACLE_ERROR = "oracle_error"
-    INFRASTRUCTURE_ERROR = "infrastructure_error"
-
-@dataclass(frozen=True)
-class SignalVector:
-    stages: tuple[tuple[str, StageStatus], ...]
-    coverage: tuple["CoverageEvidence", ...]
-```
-
-- [ ] Define `CoverageEvidence(stage, candidate_lines_covered, candidate_lines_total, candidate_branches_covered, candidate_branches_total, report_sha256, corpus_sha256, tool_digest)` and the other records. `TaskSpec`, `ExecutionEvidence`, `RunManifest` include task/benchmark version, C standard, prompt, entrypoint, contract, functional/security/fuzz/static/coverage specs, limits, CWE IDs, difficulty, split, source date, license and content digests.
+- [ ] Write RED tests proving `safe_c/v1` validates SafeC `domain_payload`, declares dynamic/static/coverage stages and produces namespaced signals through the public `DomainProfile` interface.
+- [ ] Reuse public exact-version parsing, safe paths, digests and failure classes; do not redefine them in `src/safec`.
+- [ ] Define the SafeC `domain_payload` fields exactly: C standard, entrypoint contract, functional/security/fuzz/static/coverage oracle references, resource limits, CWE IDs, difficulty, split, source date and license. Store stage-specific coverage as a versioned evidence payload with candidate line/branch covered/total counts, report/corpus/tool digests; keep the public `ExecutionEvidence` envelope unchanged.
+- [ ] Derive `safe_c/functional`, `safe_c/security`, `safe_c/asan`, `safe_c/ubsan`, `safe_c/lsan`, `safe_c/fuzz`, `safe_c/static_profile_clean` and coverage signals from public stage results. No SafeC reward weights belong in evidence or the profile.
 - [ ] Define aggregation: `skipped/unavailable/oracle_error/infrastructure_error` never equal fail; infrastructure errors retry to a fixed terminal `n`; exhausted infra attempts remain a reported missing outcome and make the run incomplete. Candidate timeouts are failures only when the sandbox and oracle completed normally.
 - [ ] Define three immutable manifest states: `draft` (proposal/tasks/arms), signed `preflight amendment` (capability, worker count, timeouts, stop-loss), and `sealed run manifest` referencing both digests. Candidate generation and evaluation begin only after the sealed digest exists; no manifest is modified in place.
 - [ ] Define stages and failure semantics in `docs/safec/architecture.md`; freeze official repository URL, LICENSE path, audited revision and reuse boundary for CWEval, LiveCodeBench, MultiPL-E, SandboxFusion and future trainer adapters. Do not import their runtime types or data without a separate license decision.
-- [ ] Run `/Users/simon/miniforge3/bin/python -m unittest tests.test_safec_contracts -v`; commit `feat: define SafeC evidence contracts`.
+- [ ] Run `/Users/simon/miniforge3/bin/python -m unittest tests.test_safec_profile -v`; commit `feat: add SafeC domain profile`.
 
 ### Task 2: Add reproducible local and remote capability manifests
 
