@@ -310,10 +310,10 @@ def _endpoint_scheme(endpoint: Any) -> str:
     try:
         parsed = urlparse(endpoint)
         hostname = parsed.hostname
-        parsed.port  # force validation of non-numeric and out-of-range ports
+        port = parsed.port  # force validation of non-numeric and out-of-range ports
     except ValueError as exc:
         raise SchemaError("target.endpoint must be an http(s) endpoint") from exc
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc or not hostname or "@" in parsed.netloc:
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc or not hostname or "@" in parsed.netloc or port == 0:
         raise SchemaError("target.endpoint must be an http(s) endpoint without userinfo")
     return parsed.scheme
 

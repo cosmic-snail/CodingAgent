@@ -63,7 +63,7 @@ class KernelTargetTests(unittest.TestCase):
     def test_inventory_rejects_invalid_endpoint_ports(self):
         source = (FIXTURES / "inventory-a.yaml").read_text()
         with tempfile.TemporaryDirectory() as directory:
-            for port in ("bad", "99999"):
+            for port in ("0", "bad", "99999"):
                 path = Path(directory) / f"inventory-{port}.yaml"
                 path.write_text(source.replace("https://a.example/generate", f"https://example.com:{port}", 1))
                 with self.subTest(port=port), self.assertRaises(SchemaError):
@@ -161,7 +161,7 @@ class KernelTargetTests(unittest.TestCase):
         spec = self.spec.to_dict()
         spec["targets"] = dict(spec["targets"])
         spec["targets"]["generation"] = "runtime-target"
-        for target in (RuntimeTarget("file:///tmp/target"), RuntimeTarget("ftp://target.example"), RuntimeTarget("bare-target"), RuntimeTarget("https://token@target.example"), RuntimeTarget("https://target.example:bad"), RuntimeTarget("https://target.example:99999")):
+        for target in (RuntimeTarget("file:///tmp/target"), RuntimeTarget("ftp://target.example"), RuntimeTarget("bare-target"), RuntimeTarget("https://token@target.example"), RuntimeTarget("https://target.example:0"), RuntimeTarget("https://target.example:bad"), RuntimeTarget("https://target.example:99999")):
             with self.subTest(endpoint=target.endpoint):
                 evaluation = RuntimeTarget("https://target.example", target_id="evaluation_current")
                 evaluation.target_kind = "evaluation"
