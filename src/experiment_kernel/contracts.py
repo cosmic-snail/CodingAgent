@@ -39,6 +39,7 @@ class StageStatus(str, Enum):
 
 _DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}\Z")
 _IDENTIFIER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
+_METRIC_COMPONENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.@-]*\Z")
 _SAMPLING_KEYS = frozenset({
     "temperature", "top_p", "top_k", "min_p", "max_tokens", "max_output_tokens",
     "stop", "n", "seed", "presence_penalty", "frequency_penalty", "repetition_penalty",
@@ -87,6 +88,17 @@ def _identifier(value: Any, field: str) -> str:
     value = _text(value, field)
     if not _IDENTIFIER_RE.fullmatch(value) or value in {".", ".."}:
         raise SchemaError(f"{field} must be a safe identifier")
+    return value
+
+
+def _metric_name(value: Any, field: str) -> str:
+    """Accept an identifier or a two-part, portable namespaced metric name."""
+    value = _text(value, field)
+    parts = value.split("/")
+    if len(parts) == 1:
+        return _identifier(value, field)
+    if len(parts) != 2 or not all(_METRIC_COMPONENT_RE.fullmatch(part) for part in parts):
+        raise SchemaError(f"{field} must be a safe metric name")
     return value
 
 
@@ -169,6 +181,53 @@ class TaskSpec:
     def to_dict(self): return {"schema_version": self.schema_version, "task_id": self.task_id, "specification": _plain_json(self.specification)}
     @classmethod
     def from_dict(cls, data): data = _strict(data, cls.FIELDS, "TaskSpec"); return cls(**data)
+
+
+@dataclass(frozen=True)
+class OracleSpec:
+    """A cross-domain oracle requested by a domain profile."""
+    schema_version: int
+    oracle_id: str
+    FIELDS: ClassVar[tuple[str, ...]] = ("schema_version", "oracle_id")
+    def __post_init__(self):
+        object.__setattr__(self, "schema_version", _version(self.schema_version))
+        object.__setattr__(self, "oracle_id", _identifier(self.oracle_id, "oracle_id"))
+    def to_dict(self): return {"schema_version": self.schema_version, "oracle_id": self.oracle_id}
+    @classmethod
+    def from_dict(cls, data): data = _strict(data, cls.FIELDS, "OracleSpec"); return cls(**data)
+
+
+@dataclass(frozen=True)
+class StageSpec:
+    """A cross-domain evaluation stage requested by a domain profile."""
+    schema_version: int
+    stage_id: str
+    FIELDS: ClassVar[tuple[str, ...]] = ("schema_version", "stage_id")
+    def __post_init__(self):
+        object.__setattr__(self, "schema_version", _version(self.schema_version))
+        object.__setattr__(self, "stage_id", _identifier(self.stage_id, "stage_id"))
+    def to_dict(self): return {"schema_version": self.schema_version, "stage_id": self.stage_id}
+    @classmethod
+    def from_dict(cls, data): data = _strict(data, cls.FIELDS, "StageSpec"); return cls(**data)
+
+
+@dataclass(frozen=True)
+class MetricPolicy:
+    """The named, profile-owned metrics emitted for an evaluation."""
+    schema_version: int
+    metric_names: tuple[str, ...]
+    FIELDS: ClassVar[tuple[str, ...]] = ("schema_version", "metric_names")
+    def __post_init__(self):
+        object.__setattr__(self, "schema_version", _version(self.schema_version))
+        if not isinstance(self.metric_names, (list, tuple)) or not all(isinstance(name, str) for name in self.metric_names):
+            raise SchemaError("metric_names must be strings")
+        names = tuple(_metric_name(name, "metric_names") for name in self.metric_names)
+        if len(set(names)) != len(names):
+            raise SchemaError("metric_names must be unique")
+        object.__setattr__(self, "metric_names", names)
+    def to_dict(self): return {"schema_version": self.schema_version, "metric_names": list(self.metric_names)}
+    @classmethod
+    def from_dict(cls, data): data = _strict(data, cls.FIELDS, "MetricPolicy"); return cls(**data)
 
 
 @dataclass(frozen=True)
@@ -275,7 +334,7 @@ class NamedSignal:
     name: str
     value: Any
     FIELDS: ClassVar[tuple[str, ...]] = ("schema_version", "name", "value")
-    def __post_init__(self): object.__setattr__(self, "schema_version", _version(self.schema_version)); object.__setattr__(self, "name", _identifier(self.name, "name")); object.__setattr__(self, "value", _frozen_json(self.value, "value"))
+    def __post_init__(self): object.__setattr__(self, "schema_version", _version(self.schema_version)); object.__setattr__(self, "name", _metric_name(self.name, "name")); object.__setattr__(self, "value", _frozen_json(self.value, "value"))
     def to_dict(self): return {"schema_version": self.schema_version, "name": self.name, "value": _plain_json(self.value)}
     @classmethod
     def from_dict(cls, data): data = _strict(data, cls.FIELDS, "NamedSignal"); return cls(**data)

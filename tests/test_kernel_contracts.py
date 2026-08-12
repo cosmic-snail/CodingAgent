@@ -11,9 +11,12 @@ from experiment_kernel import (  # noqa: E402
     CheckpointArtifact,
     ExecutionEvidence,
     NamedSignal,
+    MetricPolicy,
+    OracleSpec,
     SchemaError,
     SignalVector,
     StageResult,
+    StageSpec,
     StageStatus,
     TaskSpec,
     RunManifest,
@@ -138,6 +141,14 @@ class ContractTests(unittest.TestCase):
         infrastructure = StageResult(1, "compile", StageStatus.INFRASTRUCTURE_ERROR, "offline")
         self.assertTrue(failure.is_candidate_failure)
         self.assertFalse(infrastructure.is_candidate_failure)
+
+    def test_profile_contract_values_are_versioned_and_round_trip(self):
+        oracle = OracleSpec(1, "functional")
+        stage = StageSpec(1, "functional")
+        policy = MetricPolicy(1, ("general_c/Functional@1",))
+        self.assertEqual(oracle, OracleSpec.from_dict(oracle.to_dict()))
+        self.assertEqual(stage, StageSpec.from_dict(stage.to_dict()))
+        self.assertEqual(policy, MetricPolicy.from_dict(policy.to_dict()))
 
     def test_checkpoint_rejects_unsafe_paths_and_bad_digests(self):
         with self.assertRaises(SchemaError):

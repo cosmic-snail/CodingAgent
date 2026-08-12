@@ -1,0 +1,102 @@
+"""Tests for pluggable experiment-domain profiles."""
+import copy
+import sys
+import unittest
+from pathlib import Path
+
+
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO / "src"))
+
+from domain_profiles.general_c import GeneralCProfile  # noqa: E402
+from experiment_kernel import (  # noqa: E402
+    ExecutionEvidence,
+    MetricPolicy,
+    NamedSignal,
+    OracleSpec,
+    SchemaError,
+    StageResult,
+    StageSpec,
+    StageStatus,
+    TaskSpec,
+)
+from experiment_kernel.profiles import DomainProfile, ProfileRegistry  # noqa: E402
+
+
+def legacy_task():
+    return {
+        "id": "task-1", "category": "basics", "language": "c",
+        "title": "Return one", "description": "Return one.",
+        "signature": "int answer(void)", "result_format": "%d",
+        "tests": [{"call": "answer()", "expected": 1}],
+    }
+
+
+class KernelProfileTests(unittest.TestCase):
+    def test_general_c_converts_a_valid_legacy_task_without_mutation(self):
+        raw = legacy_task()
+        original = copy.deepcopy(raw)
+
+        task = GeneralCProfile().validate_task(raw)
+
+        self.assertEqual(raw, original)
+        self.assertEqual(task.task_id, "task-1")
+        self.assertEqual(task.specification["profile_id"], "general_c")
+        self.assertEqual(task.specification["domain_payload"]["tests"][0]["call"], "answer()")
+
+    def test_general_c_declares_compile_and_functional_stages(self):
+        self.assertEqual(
+            tuple(stage.stage_id for stage in GeneralCProfile().evaluation_stages()),
+            ("compile", "functional"),
+        )
+
+    def test_general_c_derives_baseline_namespaced_signals(self):
+        evidence = ExecutionEvidence(
+            1, "sha256:" + "a" * 64,
+            (StageResult(1, "compile", StageStatus.PASS), StageResult(1, "functional", StageStatus.FAIL)),
+        )
+        signals = {signal.name: signal.value for signal in GeneralCProfile().derive_domain_signals(evidence)}
+        self.assertEqual(signals, {
+            "general_c/Compile@1": 1.0,
+            "general_c/Functional@1": 0.0,
+            "general_c/TestPassRate": 0.0,
+        })
+
+    def test_registry_rejects_duplicate_and_unknown_profiles(self):
+        registry = ProfileRegistry()
+        registry.register(GeneralCProfile())
+        with self.assertRaises(SchemaError):
+            registry.register(GeneralCProfile())
+        with self.assertRaises(SchemaError):
+            registry.resolve("unknown")
+
+    def test_external_industrial_control_profile_uses_public_registry_seam(self):
+        class IndustrialControlProfile:
+            profile_id = "industrial_control_c"
+
+            def validate_task(self, raw):
+                return TaskSpec(1, raw["id"], {"domain_payload": dict(raw)})
+
+            def build_oracles(self, task):
+                return (OracleSpec(1, "stateful"),)
+
+            def evaluation_stages(self):
+                return (StageSpec(1, "stateful"),)
+
+            def derive_domain_signals(self, evidence):
+                return (NamedSignal(1, "industrial_control_c/stateful_correct", True),)
+
+            def metric_policy(self):
+                return MetricPolicy(1, ("industrial_control_c/stateful_correct",))
+
+        self.assertIsInstance(IndustrialControlProfile(), DomainProfile)
+        registry = ProfileRegistry()
+        registry.register(IndustrialControlProfile())
+        signals = registry.resolve("industrial_control_c").derive_domain_signals(
+            ExecutionEvidence(1, "sha256:" + "b" * 64, ())
+        )
+        self.assertEqual(signals[0].name, "industrial_control_c/stateful_correct")
+
+
+if __name__ == "__main__":
+    unittest.main()
