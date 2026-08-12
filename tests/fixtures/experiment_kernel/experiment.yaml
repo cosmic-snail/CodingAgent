@@ -1,0 +1,17 @@
+schema_version: 1
+experiment_id: safec_e0_v1
+domain_profile: safe_c/v1
+task_release: c_algosafe/v1
+generation_plan: generation_current
+evaluation_plan: evaluation_current
+training_plan: null
+targets:
+  generation: generation_current
+  evaluation: evaluation_current
+  training: null
+splits:
+  train: null
+  development: pilot
+  held_out: test
+artifact_policy:
+  store: local_evidence
