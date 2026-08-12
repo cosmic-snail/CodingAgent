@@ -1,0 +1,66 @@
+"""Contract tests for the portable experiment kernel."""
+import sys
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO / "src"))
+
+from experiment_kernel import (  # noqa: E402
+    Candidate,
+    CheckpointArtifact,
+    SchemaError,
+    StageResult,
+    StageStatus,
+    canonical_json,
+    sha256_digest,
+)
+
+
+class CanonicalTests(unittest.TestCase):
+    def test_canonical_json_is_stable_compact_and_newline_terminated(self):
+        self.assertEqual(canonical_json({"z": 1, "a": "π"}), '{"a":"π","z":1}\n')
+        self.assertEqual(sha256_digest({"z": 1, "a": "π"})[:7], "sha256:")
+
+
+class ContractTests(unittest.TestCase):
+    def test_candidate_identity_excludes_host_metadata(self):
+        first = Candidate(
+            schema_version=1, task_id="task-1", model="model", prompt="go",
+            sampling={"temperature": 0}, seed=7, content_identities={"source": "sha256:" + "a" * 64},
+        )
+        second = Candidate.from_dict(first.to_dict())
+        self.assertEqual(first.identity, second.identity)
+        self.assertNotIn("host", first.to_dict())
+        with self.assertRaises(SchemaError):
+            Candidate.from_dict({**first.to_dict(), "host": "machine"})
+
+    def test_candidate_identity_uses_only_portable_content_inputs(self):
+        fields = dict(
+            task_id="task-1", model="model", prompt="go", sampling={"temperature": 0},
+            seed=7, content_identities={"source": "sha256:" + "a" * 64},
+        )
+        self.assertEqual(Candidate(schema_version=1, **fields).identity, Candidate(schema_version=2, **fields).identity)
+
+    def test_contracts_are_immutable_and_reject_unknown_or_non_json_values(self):
+        candidate = Candidate(1, "task-1", "model", "go", {"temperature": 0}, 7, {})
+        with self.assertRaises((AttributeError, TypeError)):
+            candidate.task_id = "other"
+        with self.assertRaises(SchemaError):
+            Candidate(1, "task-1", "model", "go", {"x": object()}, 7, {})
+
+    def test_stage_failures_are_candidate_failures_but_infrastructure_errors_are_not(self):
+        failure = StageResult(1, "compile", StageStatus.FAIL, None)
+        infrastructure = StageResult(1, "compile", StageStatus.INFRASTRUCTURE_ERROR, "offline")
+        self.assertTrue(failure.is_candidate_failure)
+        self.assertFalse(infrastructure.is_candidate_failure)
+
+    def test_checkpoint_rejects_unsafe_paths_and_bad_digests(self):
+        with self.assertRaises(SchemaError):
+            CheckpointArtifact(1, "result", "../result.json", "sha256:" + "a" * 64)
+        with self.assertRaises(SchemaError):
+            CheckpointArtifact(1, "result", "result.json", "md5:bad")
+
+
+if __name__ == "__main__":
+    unittest.main()
