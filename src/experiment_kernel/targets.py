@@ -1,0 +1,252 @@
+"""Runtime execution-target inventory and fail-closed preflight binding."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from types import MappingProxyType
+from typing import Any, Dict, FrozenSet, Mapping, Optional, Protocol, Tuple, Union, runtime_checkable
+from urllib.parse import urlparse
+import os
+import re
+
+import yaml
+
+from .contracts import SchemaError, _digest, _plain_json, _strict
+from .spec import _ExperimentLoader, ExperimentSpec
+
+
+_ROLES = ("generation", "evaluation", "training")
+_ENV_RE = re.compile(r"[A-Z_][A-Z0-9_]*\Z")
+_SECRET_RE = re.compile(r"(?:secret|password|token|api[_-]?key|credential)", re.I)
+
+
+def _id(value: Any, field: str) -> str:
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*(?:/[A-Za-z0-9][A-Za-z0-9_.-]*)*", value):
+        raise SchemaError(f"{field} must be a safe logical ID")
+    return value
+
+
+@dataclass(frozen=True)
+class CapabilityRequirement:
+    os: Optional[str] = None
+    features: FrozenSet[str] = frozenset()
+
+    def __post_init__(self) -> None:
+        if self.os is not None:
+            _id(self.os, "capability requirement os")
+        object.__setattr__(self, "features", frozenset(_id(feature, "capability feature") for feature in self.features))
+
+    def satisfied_by(self, manifest: "CapabilityManifest") -> bool:
+        return (self.os is None or self.os == manifest.os) and self.features.issubset(manifest.features)
+
+
+@dataclass(frozen=True)
+class CapabilityManifest:
+    os: str
+    features: FrozenSet[str]
+    revision: str
+    observed_revision: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "os", _id(self.os, "capabilities.os"))
+        object.__setattr__(self, "features", frozenset(_id(feature, "capabilities.features") for feature in self.features))
+        object.__setattr__(self, "revision", _id(self.revision, "capabilities.revision"))
+        if self.observed_revision is not None:
+            object.__setattr__(self, "observed_revision", _id(self.observed_revision, "capabilities.observed_revision"))
+
+    @property
+    def current(self) -> bool:
+        return self.observed_revision is None or self.observed_revision == self.revision
+
+
+@dataclass(frozen=True)
+class DeploymentBundle:
+    digest: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "digest", _digest(self.digest, "deployment bundle digest"))
+
+
+@dataclass(frozen=True)
+class DeploymentReceipt:
+    bundle_digest: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "bundle_digest", _digest(self.bundle_digest, "deployment receipt digest"))
+
+
+@dataclass(frozen=True)
+class HealthReport:
+    healthy: bool
+    protocol: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.healthy, bool) or not isinstance(self.protocol, str) or not self.protocol:
+            raise SchemaError("health report is invalid")
+
+
+@runtime_checkable
+class ExecutionTarget(Protocol):
+    target_id: str
+    kind: str
+    capabilities: CapabilityManifest
+
+    def health_report(self) -> HealthReport: ...
+    def deployment_receipt(self) -> DeploymentReceipt: ...
+
+
+@runtime_checkable
+class GenerationTarget(ExecutionTarget, Protocol):
+    """A target eligible for the generation role."""
+
+
+@runtime_checkable
+class EvaluationTarget(ExecutionTarget, Protocol):
+    """A target eligible for the evaluation role."""
+
+
+@runtime_checkable
+class TrainingTarget(ExecutionTarget, Protocol):
+    """A target eligible for the training role."""
+
+
+@dataclass(frozen=True)
+class _InventoryTarget:
+    target_id: str
+    kind: str
+    endpoint: str
+    options: Mapping[str, Any]
+    capabilities: CapabilityManifest
+    health: HealthReport
+    receipt: DeploymentReceipt
+    credentials_env: Optional[str] = None
+
+    def health_report(self) -> HealthReport:
+        return self.health
+
+    def deployment_receipt(self) -> DeploymentReceipt:
+        return self.receipt
+
+
+@dataclass(frozen=True)
+class TargetBinding:
+    """An immutable, already-checked runtime binding; never part of a spec."""
+    role: str
+    target_id: str
+    kind: str
+    endpoint: str
+    options: Mapping[str, Any]
+    capabilities: CapabilityManifest
+    receipt: DeploymentReceipt
+
+
+@dataclass(frozen=True)
+class TargetBindings:
+    generation: TargetBinding
+    evaluation: TargetBinding
+    training: Optional[TargetBinding] = None
+
+
+def _manifest(data: Any) -> CapabilityManifest:
+    if not isinstance(data, Mapping) or set(data) - {"os", "features", "revision", "observed_revision"} or {"os", "features", "revision"} - set(data):
+        raise SchemaError("capabilities has invalid fields")
+    features = data["features"]
+    if not isinstance(features, list) or not all(isinstance(value, str) for value in features):
+        raise SchemaError("capabilities.features must be a list of strings")
+    return CapabilityManifest(data["os"], frozenset(features), data["revision"], data.get("observed_revision"))
+
+
+def _target(data: Any) -> _InventoryTarget:
+    required = {"target_id", "kind", "endpoint", "options", "capabilities", "health", "deployment"}
+    allowed = required | {"credentials_env"}
+    if not isinstance(data, Mapping) or set(data) - allowed or required - set(data):
+        raise SchemaError("target has invalid fields")
+    target_id, kind = _id(data["target_id"], "target_id"), data["kind"]
+    if kind not in _ROLES:
+        raise SchemaError("target.kind must be a supported role")
+    endpoint = data["endpoint"]
+    parsed = urlparse(endpoint) if isinstance(endpoint, str) else None
+    if not parsed or parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise SchemaError("target.endpoint must be an http(s) endpoint")
+    options = data["options"]
+    try:
+        options = MappingProxyType(_plain_json(options))
+    except (SchemaError, TypeError, ValueError) as exc:
+        raise SchemaError("target.options must be plain JSON") from exc
+    credentials_env = data.get("credentials_env")
+    if credentials_env is not None and (not isinstance(credentials_env, str) or not _ENV_RE.fullmatch(credentials_env)):
+        raise SchemaError("credentials_env must be an environment-variable reference")
+    health = _strict(data["health"], ("healthy", "protocol"), "health")
+    deployment = _strict(data["deployment"], ("bundle_digest",), "deployment")
+    return _InventoryTarget(target_id, kind, endpoint, options, _manifest(data["capabilities"]), HealthReport(**health), DeploymentReceipt(**deployment), credentials_env)
+
+
+class TargetRegistry:
+    """Runtime-only target registry. It never modifies portable declarations."""
+    def __init__(self, targets: Tuple[ExecutionTarget, ...], requirements: Optional[Mapping[str, CapabilityRequirement]] = None):
+        self._targets: Dict[str, ExecutionTarget] = {}
+        for target in targets:
+            if not isinstance(target, ExecutionTarget):
+                raise SchemaError("target does not satisfy ExecutionTarget")
+            target_id = _id(target.target_id, "target_id")
+            if target.kind not in _ROLES or target_id in self._targets:
+                raise SchemaError("duplicate or invalid target")
+            self._targets[target_id] = target
+        default = CapabilityRequirement("linux", frozenset({"asan", "verified_no_network"}))
+        self._requirements = {role: default for role in _ROLES}
+        if requirements:
+            for role, requirement in requirements.items():
+                if role not in _ROLES or not isinstance(requirement, CapabilityRequirement):
+                    raise SchemaError("invalid capability requirement")
+                self._requirements[role] = requirement
+
+    @classmethod
+    def from_inventory(cls, path: Union[str, Path], requirements: Optional[Mapping[str, CapabilityRequirement]] = None, reject_unsafe: bool = True) -> "TargetRegistry":
+        raw = Path(path).read_bytes()  # exactly one inventory read
+        try:
+            data = yaml.load(raw, Loader=_ExperimentLoader)
+        except (yaml.YAMLError, RecursionError) as exc:
+            raise SchemaError("target inventory YAML is invalid") from exc
+        if reject_unsafe and _contains_raw_secret(data):
+            raise SchemaError("target inventory contains a raw secret; use credentials_env")
+        data = _strict(data, ("targets",), "inventory")
+        if not isinstance(data["targets"], list):
+            raise SchemaError("inventory.targets must be a list")
+        return cls(tuple(_target(item) for item in data["targets"]), requirements)
+
+    def resolve(self, target_id: str) -> ExecutionTarget:
+        try:
+            return self._targets[_id(target_id, "target_id")]
+        except KeyError as exc:
+            raise SchemaError(f"unknown target id: {target_id}") from exc
+
+    def preflight(self, spec: ExperimentSpec) -> TargetBindings:
+        if not isinstance(spec, ExperimentSpec):
+            raise SchemaError("preflight requires an ExperimentSpec")
+        bindings = {role: self._bind(role, getattr(spec.targets, role)) for role in _ROLES if getattr(spec.targets, role) is not None}
+        return TargetBindings(bindings["generation"], bindings["evaluation"], bindings.get("training"))
+
+    def _bind(self, role: str, target_id: str) -> TargetBinding:
+        target = self.resolve(target_id)
+        if target.kind != role:
+            raise SchemaError(f"target {target_id} is not a {role} target")
+        report = target.health_report()
+        if not isinstance(report, HealthReport) or not report.healthy:
+            raise SchemaError(f"target {target_id} is unhealthy")
+        scheme = urlparse(getattr(target, "endpoint", "")).scheme
+        if report.protocol != scheme:
+            raise SchemaError(f"target {target_id} health protocol does not match endpoint")
+        if not target.capabilities.current or not self._requirements[role].satisfied_by(target.capabilities):
+            raise SchemaError(f"target {target_id} has stale or insufficient capabilities")
+        receipt = target.deployment_receipt()
+        if not isinstance(receipt, DeploymentReceipt):
+            raise SchemaError(f"target {target_id} has no valid deployment receipt")
+        return TargetBinding(role, target.target_id, target.kind, target.endpoint, MappingProxyType(dict(target.options)), target.capabilities, receipt)
+
+
+def _contains_raw_secret(value: Any, key: str = "") -> bool:
+    if isinstance(value, Mapping):
+        return any(_contains_raw_secret(item, str(name)) for name, item in value.items())
+    if isinstance(value, list):
+        return any(_contains_raw_secret(item) for item in value)
+    return bool(key != "credentials_env" and _SECRET_RE.search(key) and value not in (None, ""))
