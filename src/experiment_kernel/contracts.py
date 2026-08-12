@@ -102,6 +102,17 @@ def _metric_name(value: Any, field: str) -> str:
     return value
 
 
+def _profile_id(value: Any, field: str = "profile_id") -> str:
+    """Validate a portable, versioned logical profile ID."""
+    value = _text(value, field)
+    parts = value.split("/")
+    if len(parts) != 2:
+        raise SchemaError(f"{field} must be a versioned logical profile ID")
+    for part in parts:
+        _identifier(part, field)
+    return value
+
+
 def _logical_path(value: Any, field: str = "path") -> str:
     value = _text(value, field)
     if _is_absolute_path(value) or "\\" in value:
@@ -212,22 +223,52 @@ class StageSpec:
 
 
 @dataclass(frozen=True)
-class MetricPolicy:
-    """The named, profile-owned metrics emitted for an evaluation."""
+class MetricSpec:
+    """Aggregation semantics for one profile-owned metric."""
     schema_version: int
-    metric_names: tuple[str, ...]
-    FIELDS: ClassVar[tuple[str, ...]] = ("schema_version", "metric_names")
+    name: str
+    aggregation: str
+    numerator_signal: str | None = None
+    denominator_signal: str | None = None
+    FIELDS: ClassVar[tuple[str, ...]] = (
+        "schema_version", "name", "aggregation", "numerator_signal", "denominator_signal",
+    )
     def __post_init__(self):
         object.__setattr__(self, "schema_version", _version(self.schema_version))
-        if not isinstance(self.metric_names, (list, tuple)) or not all(isinstance(name, str) for name in self.metric_names):
-            raise SchemaError("metric_names must be strings")
-        names = tuple(_metric_name(name, "metric_names") for name in self.metric_names)
-        if len(set(names)) != len(names):
-            raise SchemaError("metric_names must be unique")
-        object.__setattr__(self, "metric_names", names)
-    def to_dict(self): return {"schema_version": self.schema_version, "metric_names": list(self.metric_names)}
+        object.__setattr__(self, "name", _metric_name(self.name, "name"))
+        if self.aggregation not in {"task_average", "pooled_ratio"}:
+            raise SchemaError("aggregation is invalid")
+        if self.aggregation == "pooled_ratio":
+            if self.numerator_signal is None or self.denominator_signal is None:
+                raise SchemaError("pooled_ratio metrics require numerator and denominator signals")
+            object.__setattr__(self, "numerator_signal", _metric_name(self.numerator_signal, "numerator_signal"))
+            object.__setattr__(self, "denominator_signal", _metric_name(self.denominator_signal, "denominator_signal"))
+        elif self.numerator_signal is not None or self.denominator_signal is not None:
+            raise SchemaError("task_average metrics cannot define ratio signals")
+    def to_dict(self): return {"schema_version": self.schema_version, "name": self.name, "aggregation": self.aggregation, "numerator_signal": self.numerator_signal, "denominator_signal": self.denominator_signal}
     @classmethod
-    def from_dict(cls, data): data = _strict(data, cls.FIELDS, "MetricPolicy"); return cls(**data)
+    def from_dict(cls, data): data = _strict(data, cls.FIELDS, "MetricSpec"); return cls(**data)
+
+
+@dataclass(frozen=True)
+class MetricPolicy:
+    """The aggregation definitions for profile-owned metrics."""
+    schema_version: int
+    metric_specs: tuple[MetricSpec, ...]
+    FIELDS: ClassVar[tuple[str, ...]] = ("schema_version", "metric_specs")
+    def __post_init__(self):
+        object.__setattr__(self, "schema_version", _version(self.schema_version))
+        if not isinstance(self.metric_specs, (list, tuple)) or not all(isinstance(spec, MetricSpec) for spec in self.metric_specs):
+            raise SchemaError("metric_specs must be MetricSpec values")
+        names = tuple(spec.name for spec in self.metric_specs)
+        if len(set(names)) != len(names):
+            raise SchemaError("metric_specs must have unique names")
+        object.__setattr__(self, "metric_specs", tuple(self.metric_specs))
+    def to_dict(self): return {"schema_version": self.schema_version, "metric_specs": [spec.to_dict() for spec in self.metric_specs]}
+    @classmethod
+    def from_dict(cls, data):
+        data = _strict(data, cls.FIELDS, "MetricPolicy")
+        return cls(data["schema_version"], tuple(MetricSpec.from_dict(spec) for spec in data["metric_specs"]))
 
 
 @dataclass(frozen=True)

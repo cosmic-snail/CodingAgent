@@ -4,21 +4,21 @@ from __future__ import annotations
 from typing import Tuple
 
 from experiment_kernel import (
-    ExecutionEvidence, MetricPolicy, NamedSignal, OracleSpec, SchemaError, StageSpec,
+    ExecutionEvidence, MetricPolicy, MetricSpec, NamedSignal, OracleSpec, SchemaError, StageSpec,
     StageStatus, TaskSpec,
 )
 from task_schema import validate_task as validate_legacy_task
 
 
 class GeneralCProfile:
-    profile_id = "general_c"
+    profile_id = "general_c/v1"
 
     def validate_task(self, raw: object) -> TaskSpec:
         validate_legacy_task(raw)
         # TaskSpec freezes JSON data, so the legacy task remains untouched.
         return TaskSpec(1, raw["id"], {
-            "profile_id": self.profile_id,
-            "domain_payload": raw,
+            "domain_profile": self.profile_id,
+            "domain_payload": {"schema_version": 1, "legacy_task": raw},
         })
 
     def build_oracles(self, task: TaskSpec) -> Tuple[OracleSpec, ...]:
@@ -50,9 +50,13 @@ class GeneralCProfile:
             NamedSignal(1, "general_c/Compile@1", float(compiled)),
             NamedSignal(1, "general_c/Functional@1", float(functional)),
             NamedSignal(1, "general_c/TestPassRate", passed_tests / total_tests),
+            NamedSignal(1, "general_c/passed_tests", passed_tests),
+            NamedSignal(1, "general_c/total_tests", total_tests),
         )
 
     def metric_policy(self) -> MetricPolicy:
         return MetricPolicy(1, (
-            "general_c/Compile@1", "general_c/Functional@1", "general_c/TestPassRate",
+            MetricSpec(1, "general_c/Compile@1", "task_average"),
+            MetricSpec(1, "general_c/Functional@1", "task_average"),
+            MetricSpec(1, "general_c/TestPassRate", "pooled_ratio", "general_c/passed_tests", "general_c/total_tests"),
         ))

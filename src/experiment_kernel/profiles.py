@@ -5,7 +5,7 @@ from typing import Protocol, Tuple, runtime_checkable
 
 from .contracts import (
     ExecutionEvidence, MetricPolicy, NamedSignal, OracleSpec, SchemaError,
-    StageSpec, TaskSpec, _identifier,
+    StageSpec, TaskSpec, _profile_id,
 )
 
 
@@ -29,13 +29,13 @@ class ProfileRegistry:
     def register(self, profile: DomainProfile) -> None:
         if not isinstance(profile, DomainProfile):
             raise SchemaError("profile does not satisfy DomainProfile")
-        profile_id = _identifier(profile.profile_id, "profile_id")
+        profile_id = _profile_id(profile.profile_id)
         if profile_id in self._profiles:
             raise SchemaError(f"duplicate profile id: {profile_id}")
         self._profiles[profile_id] = profile
 
     def resolve(self, profile_id: str) -> DomainProfile:
-        profile_id = _identifier(profile_id, "profile_id")
+        profile_id = _profile_id(profile_id)
         try:
             return self._profiles[profile_id]
         except KeyError as exc:
