@@ -39,6 +39,11 @@ class StageStatus(str, Enum):
 
 _DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}\Z")
 _IDENTIFIER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
+_SAMPLING_KEYS = frozenset({
+    "temperature", "top_p", "top_k", "min_p", "max_tokens", "max_output_tokens",
+    "stop", "n", "seed", "presence_penalty", "frequency_penalty", "repetition_penalty",
+})
+_DEPLOYMENT_KEYS = frozenset({"host", "hostname", "host_name", "address", "user", "endpoint", "url", "cwd"})
 
 
 def _json_value(value: Any, field: str = "value") -> Any:
@@ -96,7 +101,7 @@ def _logical_path(value: Any, field: str = "path") -> str:
 
 
 def _is_absolute_path(value: str) -> bool:
-    return value.startswith(("/", "\\")) or bool(re.match(r"[A-Za-z]:[\\/]", value))
+    return value.startswith(("/", "\\")) or bool(re.match(r"[A-Za-z]:", value))
 
 
 def _digest(value: Any, field: str = "digest") -> str:
@@ -118,7 +123,7 @@ def _reject_nonportable_data(value: Any, field: str) -> None:
         for key, item in value.items():
             if not isinstance(key, str):
                 raise SchemaError(f"{field} keys must be strings")
-            if key.lower() in {"host", "address", "user"}:
+            if key.lower() in _DEPLOYMENT_KEYS:
                 raise SchemaError(f"{field} must not contain deployment metadata")
             if _is_absolute_path(key):
                 raise SchemaError(f"{field} must not contain absolute paths")
@@ -140,6 +145,15 @@ def _strict(data: Any, fields: Sequence[str], name: str) -> Mapping[str, Any]:
     if missing:
         raise SchemaError(f"{name} is missing fields: {', '.join(sorted(missing))}")
     return data
+
+
+def _sampling(value: Any) -> Mapping[str, Any]:
+    value = _mapping(value, "sampling")
+    unknown = set(value) - _SAMPLING_KEYS
+    if unknown:
+        raise SchemaError(f"sampling has unsupported keys: {', '.join(sorted(unknown))}")
+    _reject_nonportable_data(value, "sampling")
+    return value
 
 
 @dataclass(frozen=True)
@@ -175,8 +189,7 @@ class Candidate:
         object.__setattr__(self, "prompt", _text(self.prompt, "prompt"))
         _reject_nonportable_data(self.model, "model")
         _reject_nonportable_data(self.prompt, "prompt")
-        object.__setattr__(self, "sampling", _mapping(self.sampling, "sampling"))
-        _reject_nonportable_data(self.sampling, "sampling")
+        object.__setattr__(self, "sampling", _sampling(self.sampling))
         object.__setattr__(self, "seed", _frozen_json(self.seed, "seed"))
         _reject_nonportable_data(self.seed, "seed")
         identities = _mapping(self.content_identities, "content_identities")
@@ -308,6 +321,10 @@ class RunManifest:
         object.__setattr__(self, "schema_version", _version(self.schema_version))
         if not all((isinstance(self.task, TaskSpec), isinstance(self.candidate, Candidate), isinstance(self.evidence, ExecutionEvidence), isinstance(self.signals, SignalVector))): raise SchemaError("manifest members have invalid types")
         if not isinstance(self.checkpoints, (list, tuple)) or not all(isinstance(x, CheckpointArtifact) for x in self.checkpoints): raise SchemaError("checkpoints must be CheckpointArtifact values")
+        if self.candidate.task_id != self.task.task_id:
+            raise SchemaError("candidate.task_id must match task.task_id")
+        if self.evidence.candidate_id != self.candidate.candidate_id:
+            raise SchemaError("evidence.candidate_id must match candidate identity")
         object.__setattr__(self, "checkpoints", tuple(self.checkpoints))
     def to_dict(self): return {"schema_version": self.schema_version, "task": self.task.to_dict(), "candidate": self.candidate.to_dict(), "evidence": self.evidence.to_dict(), "signals": self.signals.to_dict(), "checkpoints": [x.to_dict() for x in self.checkpoints]}
     @classmethod

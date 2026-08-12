@@ -9,10 +9,14 @@ sys.path.insert(0, str(REPO / "src"))
 from experiment_kernel import (  # noqa: E402
     Candidate,
     CheckpointArtifact,
+    ExecutionEvidence,
     NamedSignal,
     SchemaError,
+    SignalVector,
     StageResult,
     StageStatus,
+    TaskSpec,
+    RunManifest,
     canonical_bytes,
     canonical_digest,
     canonical_json,
@@ -85,6 +89,26 @@ class ContractTests(unittest.TestCase):
             Candidate(1, "task-1", "/Users/alice/model", "go", {}, 7, {})
         with self.assertRaises(SchemaError):
             Candidate(1, "task-1", "model", r"C:\\Users\\alice\\prompt", {}, 7, {})
+
+    def test_candidate_sampling_rejects_deployment_metadata_and_drive_relative_paths(self):
+        for sampling in (
+            {"hostname": "machine"}, {"host_name": "machine"}, {"endpoint": "https://service"},
+            {"url": "https://service"}, {"cwd": "C:private"}, {"unknown": 1},
+        ):
+            with self.subTest(sampling=sampling), self.assertRaises(SchemaError):
+                Candidate(1, "task-1", "model", "go", sampling, 7, {})
+
+    def test_manifest_rejects_cross_task_and_cross_candidate_evidence(self):
+        candidate = Candidate(1, "task-1", "model", "go", {}, 7, {})
+        task = TaskSpec(1, "task-1", {})
+        signal = SignalVector(1, ())
+        cross_task = TaskSpec(1, "task-2", {})
+        evidence = ExecutionEvidence(1, candidate.candidate_id, ())
+        with self.assertRaises(SchemaError):
+            RunManifest(1, cross_task, candidate, evidence, signal, ())
+        other = Candidate(1, "task-2", "model", "go", {}, 7, {})
+        with self.assertRaises(SchemaError):
+            RunManifest(1, task, candidate, ExecutionEvidence(1, other.candidate_id, ()), signal, ())
 
     def test_candidate_create_is_deterministic_and_round_trippable(self):
         first = Candidate.create(
