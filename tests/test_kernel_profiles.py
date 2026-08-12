@@ -109,10 +109,15 @@ class KernelProfileTests(unittest.TestCase):
             registry.register(GeneralCProfile())
         with self.assertRaises(SchemaError):
             registry.resolve("unknown")
+        for profile_id in ("general_c/foo", "general_c/v0", "general_c/v01"):
+            invalid = GeneralCProfile()
+            invalid.profile_id = profile_id
+            with self.subTest(profile_id=profile_id), self.assertRaises(SchemaError):
+                registry.register(invalid)
 
     def test_external_industrial_control_profile_uses_public_registry_seam(self):
         class IndustrialControlProfile:
-            profile_id = "industrial_control_c/test-v1"
+            profile_id = "industrial_control_c/v1"
 
             def validate_task(self, raw):
                 return TaskSpec(1, raw["id"], {"domain_payload": dict(raw)})
@@ -132,7 +137,7 @@ class KernelProfileTests(unittest.TestCase):
         self.assertIsInstance(IndustrialControlProfile(), DomainProfile)
         registry = ProfileRegistry()
         registry.register(IndustrialControlProfile())
-        signals = registry.resolve("industrial_control_c/test-v1").derive_domain_signals(
+        signals = registry.resolve("industrial_control_c/v1").derive_domain_signals(
             ExecutionEvidence(1, "sha256:" + "b" * 64, ())
         )
         self.assertEqual(signals[0].name, "industrial_control_c/stateful_correct")

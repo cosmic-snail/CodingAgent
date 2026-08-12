@@ -40,6 +40,7 @@ class StageStatus(str, Enum):
 _DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}\Z")
 _IDENTIFIER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 _METRIC_COMPONENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.@-]*\Z")
+_PROFILE_VERSION_RE = re.compile(r"v[1-9][0-9]*\Z")
 _SAMPLING_KEYS = frozenset({
     "temperature", "top_p", "top_k", "min_p", "max_tokens", "max_output_tokens",
     "stop", "n", "seed", "presence_penalty", "frequency_penalty", "repetition_penalty",
@@ -108,8 +109,9 @@ def _profile_id(value: Any, field: str = "profile_id") -> str:
     parts = value.split("/")
     if len(parts) != 2:
         raise SchemaError(f"{field} must be a versioned logical profile ID")
-    for part in parts:
-        _identifier(part, field)
+    _identifier(parts[0], field)
+    if not _PROFILE_VERSION_RE.fullmatch(parts[1]):
+        raise SchemaError(f"{field} must end in a positive vN version")
     return value
 
 
@@ -352,7 +354,13 @@ class StageResult:
     def is_candidate_failure(self): return self.status is StageStatus.FAIL
     def to_dict(self): return {"schema_version": self.schema_version, "stage": self.stage, "status": self.status.value, "detail": self.detail, "payload": _plain_json(self.payload)}
     @classmethod
-    def from_dict(cls, data): data = _strict(data, cls.FIELDS, "StageResult"); return cls(**data)
+    def from_dict(cls, data):
+        # Payload was added after v1 records were already serialized.  Missing
+        # payload therefore means the immutable empty object for those records.
+        if isinstance(data, Mapping) and "payload" not in data:
+            data = {**data, "payload": {}}
+        data = _strict(data, cls.FIELDS, "StageResult")
+        return cls(**data)
 
 
 @dataclass(frozen=True)

@@ -150,6 +150,22 @@ class ContractTests(unittest.TestCase):
         with self.assertRaises(SchemaError):
             StageResult(1, "functional", StageStatus.FAIL, payload={"count": object()})
 
+    def test_v1_evidence_and_manifest_without_payload_remain_readable(self):
+        candidate = Candidate(1, "task-1", "model", "go", {}, 7, {})
+        legacy_evidence = {
+            "schema_version": 1,
+            "candidate_id": candidate.candidate_id,
+            "stages": [{"schema_version": 1, "stage": "compile", "status": "pass", "detail": None}],
+        }
+        evidence = ExecutionEvidence.from_dict(legacy_evidence)
+        self.assertEqual(evidence.stages[0].payload, {})
+        self.assertEqual(evidence.to_dict()["stages"][0]["payload"], {})
+
+        manifest = RunManifest(1, TaskSpec(1, "task-1", {}), candidate, evidence, SignalVector(1, ()), ())
+        legacy_manifest = manifest.to_dict()
+        del legacy_manifest["evidence"]["stages"][0]["payload"]
+        self.assertEqual(RunManifest.from_dict(legacy_manifest), manifest)
+
     def test_profile_contract_values_are_versioned_and_round_trip(self):
         oracle = OracleSpec(1, "functional")
         stage = StageSpec(1, "functional")
