@@ -638,6 +638,11 @@ class AssessTaskTests(unittest.TestCase):
 
 
 class ProbeTests(unittest.TestCase):
+    def test_macos_omits_nproc_limit_that_breaks_apple_clang_spawn(self):
+        with patch.object(quality_c.sys, "platform", "darwin"):
+            limit_ids = {resource_id for resource_id, _value in quality_c._resource_specs(timeout_s=2)}
+        self.assertNotIn(quality_c.resource.RLIMIT_NPROC, limit_ids)
+
     def test_structured_probe_records_build_run_and_execution_protections(self):
         result = quality_c.probe_sanitizer(
             compiler(), SANITIZER_FLAGS, RUNTIME_ENV, timeout_s=2

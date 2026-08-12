@@ -113,13 +113,16 @@ class _BoundedStream:
 def _resource_specs(timeout_s: float) -> list[tuple[int, int]]:
     if resource is None:
         return []
-    requested = (
+    requested = [
         ("RLIMIT_CPU", max(1, math.ceil(timeout_s) + 1)),
         ("RLIMIT_AS", 64 * 1024**4),
         ("RLIMIT_FSIZE", 16 * 1024**2),
-        ("RLIMIT_NPROC", 512),
         ("RLIMIT_NOFILE", 64),
-    )
+    ]
+    # Apple Clang starts its linker via posix_spawn; macOS rejects that child
+    # under this cap even when the requested process count is otherwise safe.
+    if sys.platform != "darwin":
+        requested.append(("RLIMIT_NPROC", 512))
     specs = []
     for name, limit in requested:
         resource_id = getattr(resource, name, None)
@@ -136,8 +139,9 @@ def execution_protections(timeout_s: float) -> dict:
     """Describe the local mitigations used without claiming sandbox isolation."""
     supported_limits = []
     if resource is not None:
+        enabled_ids = {resource_id for resource_id, _limit in _resource_specs(timeout_s)}
         for name in ("RLIMIT_CPU", "RLIMIT_AS", "RLIMIT_FSIZE", "RLIMIT_NPROC", "RLIMIT_NOFILE"):
-            if getattr(resource, name, None) is not None:
+            if getattr(resource, name, None) in enabled_ids:
                 supported_limits.append(name)
     return {
         "security_sandbox": False,
