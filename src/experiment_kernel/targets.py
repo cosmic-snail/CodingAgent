@@ -11,7 +11,7 @@ import re
 
 import yaml
 
-from .contracts import SchemaError, _digest, _plain_json, _strict
+from .contracts import CapabilityError, SchemaError, _digest, _frozen_json, _plain_json, _strict
 from .spec import _ExperimentLoader, ExperimentSpec
 
 
@@ -88,44 +88,62 @@ class HealthReport:
 @runtime_checkable
 class ExecutionTarget(Protocol):
     target_id: str
-    kind: str
-    capabilities: CapabilityManifest
+    target_kind: str
+    endpoint: str
+    options: Mapping[str, Any]
 
-    def health_report(self) -> HealthReport: ...
-    def deployment_receipt(self) -> DeploymentReceipt: ...
+    def capabilities(self) -> CapabilityManifest: ...
+    def health(self) -> HealthReport: ...
+    def prepare(self, bundle: DeploymentBundle) -> DeploymentReceipt: ...
 
 
 @runtime_checkable
 class GenerationTarget(ExecutionTarget, Protocol):
     """A target eligible for the generation role."""
+    def generate(self, request: Mapping[str, Any]) -> Any: ...
 
 
 @runtime_checkable
 class EvaluationTarget(ExecutionTarget, Protocol):
     """A target eligible for the evaluation role."""
+    def evaluate(self, request: Mapping[str, Any]) -> Any: ...
 
 
 @runtime_checkable
 class TrainingTarget(ExecutionTarget, Protocol):
     """A target eligible for the training role."""
+    def train(self, request: Mapping[str, Any]) -> Any: ...
 
 
 @dataclass(frozen=True)
 class _InventoryTarget:
     target_id: str
-    kind: str
+    target_kind: str
     endpoint: str
     options: Mapping[str, Any]
-    capabilities: CapabilityManifest
-    health: HealthReport
+    _capabilities: CapabilityManifest
+    _health: HealthReport
+    bundle: DeploymentBundle
     receipt: DeploymentReceipt
     credentials_env: Optional[str] = None
 
-    def health_report(self) -> HealthReport:
-        return self.health
+    def capabilities(self) -> CapabilityManifest:
+        return self._capabilities
 
-    def deployment_receipt(self) -> DeploymentReceipt:
+    def health(self) -> HealthReport:
+        return self._health
+
+    def prepare(self, bundle: DeploymentBundle) -> DeploymentReceipt:
         return self.receipt
+
+    def generate(self, request: Mapping[str, Any]) -> Any:
+        raise CapabilityError("inventory target cannot generate directly")
+
+    def evaluate(self, request: Mapping[str, Any]) -> Any:
+        raise CapabilityError("inventory target cannot evaluate directly")
+
+    def train(self, request: Mapping[str, Any]) -> Any:
+        raise CapabilityError("inventory target cannot train directly")
 
 
 @dataclass(frozen=True)
@@ -137,6 +155,7 @@ class TargetBinding:
     endpoint: str
     options: Mapping[str, Any]
     capabilities: CapabilityManifest
+    bundle: DeploymentBundle
     receipt: DeploymentReceipt
 
 
@@ -170,15 +189,19 @@ def _target(data: Any) -> _InventoryTarget:
         raise SchemaError("target.endpoint must be an http(s) endpoint")
     options = data["options"]
     try:
-        options = MappingProxyType(_plain_json(options))
+        options = _frozen_json(_plain_json(options), "target.options")
     except (SchemaError, TypeError, ValueError) as exc:
         raise SchemaError("target.options must be plain JSON") from exc
     credentials_env = data.get("credentials_env")
     if credentials_env is not None and (not isinstance(credentials_env, str) or not _ENV_RE.fullmatch(credentials_env)):
         raise SchemaError("credentials_env must be an environment-variable reference")
     health = _strict(data["health"], ("healthy", "protocol"), "health")
-    deployment = _strict(data["deployment"], ("bundle_digest",), "deployment")
-    return _InventoryTarget(target_id, kind, endpoint, options, _manifest(data["capabilities"]), HealthReport(**health), DeploymentReceipt(**deployment), credentials_env)
+    deployment = data["deployment"]
+    if not isinstance(deployment, Mapping) or set(deployment) - {"bundle_digest", "receipt_bundle_digest"} or "bundle_digest" not in deployment:
+        raise SchemaError("deployment has invalid fields")
+    bundle = DeploymentBundle(deployment["bundle_digest"])
+    receipt = DeploymentReceipt(deployment.get("receipt_bundle_digest", bundle.digest))
+    return _InventoryTarget(target_id, kind, endpoint, options, _manifest(data["capabilities"]), HealthReport(**health), bundle, receipt, credentials_env)
 
 
 class TargetRegistry:
@@ -186,11 +209,17 @@ class TargetRegistry:
     def __init__(self, targets: Tuple[ExecutionTarget, ...], requirements: Optional[Mapping[str, CapabilityRequirement]] = None):
         self._targets: Dict[str, ExecutionTarget] = {}
         for target in targets:
-            if not isinstance(target, ExecutionTarget):
-                raise SchemaError("target does not satisfy ExecutionTarget")
-            target_id = _id(target.target_id, "target_id")
-            if target.kind not in _ROLES or target_id in self._targets:
+            target_id = _target_attribute(target, "target_id")
+            target_kind = _target_attribute(target, "target_kind")
+            if not isinstance(target_id, str) or not isinstance(target_kind, str):
+                raise SchemaError("target has invalid runtime attributes")
+            target_id = _id(target_id, "target_id")
+            if target_kind not in _ROLES or target_id in self._targets:
                 raise SchemaError("duplicate or invalid target")
+            for name in ("endpoint", "options", "capabilities", "health", "prepare"):
+                value = _target_attribute(target, name)
+                if name in {"capabilities", "health", "prepare"} and not callable(value):
+                    raise SchemaError("target has invalid runtime methods")
             self._targets[target_id] = target
         default = CapabilityRequirement("linux", frozenset({"asan", "verified_no_network"}))
         self._requirements = {role: default for role in _ROLES}
@@ -228,20 +257,44 @@ class TargetRegistry:
 
     def _bind(self, role: str, target_id: str) -> TargetBinding:
         target = self.resolve(target_id)
-        if target.kind != role:
+        target_kind = _target_attribute(target, "target_kind")
+        endpoint = _target_attribute(target, "endpoint")
+        options = _target_attribute(target, "options")
+        if target_kind != role:
             raise SchemaError(f"target {target_id} is not a {role} target")
-        report = target.health_report()
+        try:
+            report = target.health()
+            capabilities = target.capabilities()
+        except (AttributeError, TypeError) as exc:
+            raise SchemaError(f"target {target_id} has invalid runtime methods") from exc
         if not isinstance(report, HealthReport) or not report.healthy:
             raise SchemaError(f"target {target_id} is unhealthy")
-        scheme = urlparse(getattr(target, "endpoint", "")).scheme
+        scheme = urlparse(endpoint if isinstance(endpoint, str) else "").scheme
         if report.protocol != scheme:
             raise SchemaError(f"target {target_id} health protocol does not match endpoint")
-        if not target.capabilities.current or not self._requirements[role].satisfied_by(target.capabilities):
+        if not isinstance(capabilities, CapabilityManifest) or not capabilities.current or not self._requirements[role].satisfied_by(capabilities):
             raise SchemaError(f"target {target_id} has stale or insufficient capabilities")
-        receipt = target.deployment_receipt()
-        if not isinstance(receipt, DeploymentReceipt):
+        bundle = _target_attribute(target, "bundle")
+        if not isinstance(bundle, DeploymentBundle):
+            raise SchemaError(f"target {target_id} has no expected deployment bundle")
+        try:
+            receipt = target.prepare(bundle)
+        except (AttributeError, TypeError) as exc:
+            raise SchemaError(f"target {target_id} cannot prepare expected deployment bundle") from exc
+        if not isinstance(receipt, DeploymentReceipt) or receipt.bundle_digest != bundle.digest:
             raise SchemaError(f"target {target_id} has no valid deployment receipt")
-        return TargetBinding(role, target.target_id, target.kind, target.endpoint, MappingProxyType(dict(target.options)), target.capabilities, receipt)
+        try:
+            sealed_options = _frozen_json(_plain_json(options), "target.options")
+        except (SchemaError, TypeError, ValueError) as exc:
+            raise SchemaError(f"target {target_id} has invalid options") from exc
+        return TargetBinding(role, target.target_id, target_kind, endpoint, sealed_options, capabilities, bundle, receipt)
+
+
+def _target_attribute(target: object, name: str) -> Any:
+    try:
+        return getattr(target, name)
+    except AttributeError as exc:
+        raise SchemaError(f"target is missing {name}") from exc
 
 
 def _contains_raw_secret(value: Any, key: str = "") -> bool:

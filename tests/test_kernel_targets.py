@@ -30,9 +30,12 @@ class KernelTargetTests(unittest.TestCase):
         self.assertEqual(bindings.generation.target_id, "generation_current")
         self.assertEqual(bindings.evaluation.target_id, "evaluation_current")
         self.assertEqual(bindings.generation.endpoint, "https://a.example/generate")
+        self.assertEqual(bindings.generation.bundle.digest, "sha256:" + "a" * 64)
         self.assertEqual(bindings.generation.receipt.bundle_digest, "sha256:" + "a" * 64)
         with self.assertRaises((AttributeError, TypeError)):
             bindings.generation.options["x"] = "y"
+        with self.assertRaises((AttributeError, TypeError)):
+            bindings.generation.options["nested"]["items"].append("mutate")
 
     def test_inventory_is_read_once_and_does_not_change_portable_digest(self):
         reads = {"count": 0}
@@ -57,7 +60,7 @@ class KernelTargetTests(unittest.TestCase):
 
     def test_rejects_unknown_role_mismatch_and_unhealthy_or_stale_targets(self):
         registry = TargetRegistry.from_inventory(FIXTURES / "inventory-a.yaml")
-        for target_id in ("unknown", "evaluation_current", "generation_stale", "generation_down"):
+        for target_id in ("unknown", "evaluation_current", "generation_stale", "generation_down", "generation_wrong_receipt"):
             spec = self.spec.to_dict()
             spec["targets"] = dict(spec["targets"])
             spec["targets"]["generation"] = target_id
@@ -76,6 +79,10 @@ class KernelTargetTests(unittest.TestCase):
         spec["targets"]["generation"] = "generation_incapable"
         with self.assertRaises(SchemaError):
             registry.preflight(type(self.spec).from_dict(spec))
+
+    def test_registry_rejects_malformed_runtime_target_without_attribute_error(self):
+        with self.assertRaises(SchemaError):
+            TargetRegistry((object(),))
 
 
 if __name__ == "__main__":

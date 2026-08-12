@@ -2,7 +2,7 @@ targets:
   - target_id: generation_current
     kind: generation
     endpoint: https://a.example/generate
-    options: {model: local-a}
+    options: {model: local-a, nested: {items: [sealed]}}
     credentials_env: KERNEL_API_TOKEN
     capabilities: {os: linux, features: [asan, verified_no_network], revision: cap-a}
     health: {healthy: true, protocol: https}
@@ -35,3 +35,12 @@ targets:
     capabilities: {os: linux, features: [verified_no_network], revision: cap-plain}
     health: {healthy: true, protocol: https}
     deployment: {bundle_digest: sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee}
+  - target_id: generation_wrong_receipt
+    kind: generation
+    endpoint: https://a.example/wrong-receipt
+    options: {}
+    capabilities: {os: linux, features: [asan, verified_no_network], revision: cap-receipt}
+    health: {healthy: true, protocol: https}
+    deployment:
+      bundle_digest: sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+      receipt_bundle_digest: sha256:9999999999999999999999999999999999999999999999999999999999999999
