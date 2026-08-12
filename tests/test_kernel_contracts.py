@@ -9,6 +9,7 @@ sys.path.insert(0, str(REPO / "src"))
 from experiment_kernel import (  # noqa: E402
     Candidate,
     CheckpointArtifact,
+    NamedSignal,
     SchemaError,
     StageResult,
     StageStatus,
@@ -48,6 +49,21 @@ class ContractTests(unittest.TestCase):
             candidate.task_id = "other"
         with self.assertRaises(SchemaError):
             Candidate(1, "task-1", "model", "go", {"x": object()}, 7, {})
+
+    def test_candidate_rejects_nested_deployment_metadata_and_unsafe_content_keys(self):
+        with self.assertRaises(SchemaError):
+            Candidate(1, "task-1", "model", "go", {"outer": {"host": "machine"}}, 7, {})
+        with self.assertRaises(SchemaError):
+            Candidate(1, "task-1", "model", "go", {}, 7, {"/tmp/source": "sha256:" + "a" * 64})
+        with self.assertRaises(SchemaError):
+            Candidate(1, "task-1", "model", "go", {}, 7, {"user": "sha256:" + "a" * 64})
+
+    def test_named_signal_is_schema_versioned_and_strictly_round_trips(self):
+        signal = NamedSignal(1, "score", 0.9)
+        self.assertEqual(signal, NamedSignal.from_dict(signal.to_dict()))
+        self.assertEqual(signal.to_dict()["schema_version"], 1)
+        with self.assertRaises(SchemaError):
+            NamedSignal.from_dict({"name": "score", "value": 0.9})
 
     def test_stage_failures_are_candidate_failures_but_infrastructure_errors_are_not(self):
         failure = StageResult(1, "compile", StageStatus.FAIL, None)

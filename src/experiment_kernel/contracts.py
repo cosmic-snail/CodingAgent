@@ -107,6 +107,18 @@ def _mapping(value: Any, field: str) -> Mapping[str, Any]:
     return MappingProxyType({key: _frozen_json(item, f"{field}.{key}") for key, item in value.items()})
 
 
+def _reject_environment_keys(value: Any, field: str) -> None:
+    """Reject deployment metadata anywhere in an identity-bearing JSON object."""
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            if key.lower() in {"host", "address", "user"}:
+                raise SchemaError(f"{field} must not contain deployment metadata")
+            _reject_environment_keys(item, field)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _reject_environment_keys(item, field)
+
+
 def _strict(data: Any, fields: Sequence[str], name: str) -> Mapping[str, Any]:
     if not isinstance(data, Mapping):
         raise SchemaError(f"{name} must be an object")
@@ -150,9 +162,14 @@ class Candidate:
         object.__setattr__(self, "model", _text(self.model, "model"))
         object.__setattr__(self, "prompt", _text(self.prompt, "prompt"))
         object.__setattr__(self, "sampling", _mapping(self.sampling, "sampling"))
+        _reject_environment_keys(self.sampling, "sampling")
         object.__setattr__(self, "seed", _frozen_json(self.seed, "seed"))
         identities = _mapping(self.content_identities, "content_identities")
-        for key, value in identities.items(): _digest(value, f"content_identities.{key}")
+        for key, value in identities.items():
+            if key.lower() in {"host", "address", "user"}:
+                raise SchemaError("content_identities must not contain deployment metadata")
+            _logical_path(key, "content_identities key")
+            _digest(value, f"content_identities.{key}")
         object.__setattr__(self, "content_identities", identities)
     def to_dict(self): return {"schema_version": self.schema_version, "task_id": self.task_id, "model": self.model, "prompt": self.prompt, "sampling": _plain_json(self.sampling), "seed": _plain_json(self.seed), "content_identities": _plain_json(self.content_identities)}
     @classmethod
@@ -205,11 +222,12 @@ class ExecutionEvidence:
 
 @dataclass(frozen=True)
 class NamedSignal:
+    schema_version: int
     name: str
     value: Any
-    FIELDS: ClassVar[tuple[str, ...]] = ("name", "value")
-    def __post_init__(self): object.__setattr__(self, "name", _identifier(self.name, "name")); object.__setattr__(self, "value", _frozen_json(self.value, "value"))
-    def to_dict(self): return {"name": self.name, "value": _plain_json(self.value)}
+    FIELDS: ClassVar[tuple[str, ...]] = ("schema_version", "name", "value")
+    def __post_init__(self): object.__setattr__(self, "schema_version", _version(self.schema_version)); object.__setattr__(self, "name", _identifier(self.name, "name")); object.__setattr__(self, "value", _frozen_json(self.value, "value"))
+    def to_dict(self): return {"schema_version": self.schema_version, "name": self.name, "value": _plain_json(self.value)}
     @classmethod
     def from_dict(cls, data): data = _strict(data, cls.FIELDS, "NamedSignal"); return cls(**data)
 
