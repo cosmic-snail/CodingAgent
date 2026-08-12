@@ -216,7 +216,7 @@ def load_experiment_spec(path: Union[str, Path]) -> ExperimentSpec:
     raw = Path(path).read_bytes()
     try:
         data = yaml.load(raw, Loader=_ExperimentLoader)
-    except yaml.YAMLError as exc:
+    except (yaml.YAMLError, RecursionError) as exc:
         raise SchemaError("experiment YAML is invalid") from exc
     spec = ExperimentSpec.from_dict(data)
     object.__setattr__(spec, "source_digest", "sha256:" + hashlib.sha256(raw).hexdigest())

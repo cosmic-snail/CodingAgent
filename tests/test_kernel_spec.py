@@ -86,6 +86,12 @@ class ExperimentSpecTests(unittest.TestCase):
         with self.assertRaises(SchemaError):
             self.load(source)
 
+    def test_rejects_deep_yaml_sequence_as_schema_error(self):
+        nested = "[" * 1200 + "null" + "]" * 1200
+        source = FIXTURE.read_text().replace("artifact_policy:\n  store: local_evidence", "artifact_policy: " + nested)
+        with self.assertRaises(SchemaError):
+            self.load(source)
+
     def test_raw_byte_changes_change_source_digest(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "experiment.yaml"
