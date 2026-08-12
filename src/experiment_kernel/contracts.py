@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import re
 from dataclasses import dataclass
 from enum import Enum
 from types import MappingProxyType
 from typing import Any, ClassVar, Mapping, Sequence
 
-from .canonical import sha256_digest
+from .canonical import canonical_digest
 
 
 class SchemaError(ValueError):
@@ -66,8 +67,8 @@ def _plain_json(value: Any) -> Any:
 
 
 def _version(value: Any) -> int:
-    if not isinstance(value, int) or isinstance(value, bool) or value < 1:
-        raise SchemaError("schema_version must be a positive integer")
+    if not isinstance(value, int) or isinstance(value, bool) or value != 1:
+        raise SchemaError("schema_version must be exactly 1")
     return value
 
 
@@ -107,16 +108,22 @@ def _mapping(value: Any, field: str) -> Mapping[str, Any]:
     return MappingProxyType({key: _frozen_json(item, f"{field}.{key}") for key, item in value.items()})
 
 
-def _reject_environment_keys(value: Any, field: str) -> None:
-    """Reject deployment metadata anywhere in an identity-bearing JSON object."""
+def _reject_nonportable_data(value: Any, field: str) -> None:
+    """Reject deployment metadata and absolute paths in identity-bearing data."""
     if isinstance(value, Mapping):
         for key, item in value.items():
+            if not isinstance(key, str):
+                raise SchemaError(f"{field} keys must be strings")
             if key.lower() in {"host", "address", "user"}:
                 raise SchemaError(f"{field} must not contain deployment metadata")
-            _reject_environment_keys(item, field)
+            if key.startswith(("/", "\\")):
+                raise SchemaError(f"{field} must not contain absolute paths")
+            _reject_nonportable_data(item, field)
     elif isinstance(value, (list, tuple)):
         for item in value:
-            _reject_environment_keys(item, field)
+            _reject_nonportable_data(item, field)
+    elif isinstance(value, str) and value.startswith(("/", "\\")):
+        raise SchemaError(f"{field} must not contain absolute paths")
 
 
 def _strict(data: Any, fields: Sequence[str], name: str) -> Mapping[str, Any]:
@@ -155,34 +162,57 @@ class Candidate:
     sampling: Mapping[str, Any]
     seed: Any
     content_identities: Mapping[str, str]
-    FIELDS: ClassVar[tuple[str, ...]] = ("schema_version", "task_id", "model", "prompt", "sampling", "seed", "content_identities")
+    task_revision: str | None = None
+    FIELDS: ClassVar[tuple[str, ...]] = ("schema_version", "task_id", "model", "prompt", "sampling", "seed", "content_identities", "task_revision")
     def __post_init__(self):
         object.__setattr__(self, "schema_version", _version(self.schema_version))
         object.__setattr__(self, "task_id", _identifier(self.task_id, "task_id"))
         object.__setattr__(self, "model", _text(self.model, "model"))
         object.__setattr__(self, "prompt", _text(self.prompt, "prompt"))
         object.__setattr__(self, "sampling", _mapping(self.sampling, "sampling"))
-        _reject_environment_keys(self.sampling, "sampling")
+        _reject_nonportable_data(self.sampling, "sampling")
         object.__setattr__(self, "seed", _frozen_json(self.seed, "seed"))
+        _reject_nonportable_data(self.seed, "seed")
         identities = _mapping(self.content_identities, "content_identities")
+        _reject_nonportable_data(identities, "content_identities")
         for key, value in identities.items():
             if key.lower() in {"host", "address", "user"}:
                 raise SchemaError("content_identities must not contain deployment metadata")
             _logical_path(key, "content_identities key")
             _digest(value, f"content_identities.{key}")
         object.__setattr__(self, "content_identities", identities)
-    def to_dict(self): return {"schema_version": self.schema_version, "task_id": self.task_id, "model": self.model, "prompt": self.prompt, "sampling": _plain_json(self.sampling), "seed": _plain_json(self.seed), "content_identities": _plain_json(self.content_identities)}
+        if self.task_revision is not None:
+            object.__setattr__(self, "task_revision", _text(self.task_revision, "task_revision"))
+            _reject_nonportable_data(self.task_revision, "task_revision")
+    def to_dict(self): return {"schema_version": self.schema_version, "task_id": self.task_id, "model": self.model, "prompt": self.prompt, "sampling": _plain_json(self.sampling), "seed": _plain_json(self.seed), "content_identities": _plain_json(self.content_identities), "task_revision": self.task_revision}
     @classmethod
     def from_dict(cls, data): data = _strict(data, cls.FIELDS, "Candidate"); return cls(**data)
     @property
     def identity(self):
-        return sha256_digest({
+        return canonical_digest({
             "task_id": self.task_id, "model": self.model, "prompt": self.prompt,
             "sampling": _plain_json(self.sampling), "seed": _plain_json(self.seed),
-            "content_identities": _plain_json(self.content_identities),
+            "content_identities": _plain_json(self.content_identities), "task_revision": self.task_revision,
         })
     @property
     def candidate_id(self): return self.identity
+    @classmethod
+    def create(cls, task_id, task_revision, model_id, prompt_digest, sampling, seed, raw_response: bytes, sources: Mapping[str, bytes]):
+        """Build a portable candidate from content bytes and their stable identities."""
+        _text(task_revision, "task_revision")
+        _digest(prompt_digest, "prompt_digest")
+        if not isinstance(raw_response, bytes):
+            raise SchemaError("raw_response must be bytes")
+        if not isinstance(sources, Mapping):
+            raise SchemaError("sources must be an object")
+        _reject_nonportable_data(sources, "sources")
+        identities = {"raw_response": "sha256:" + hashlib.sha256(raw_response).hexdigest()}
+        for path, content in sources.items():
+            _logical_path(path, "source path")
+            if not isinstance(content, bytes):
+                raise SchemaError("source content must be bytes")
+            identities[f"source/{path}"] = "sha256:" + hashlib.sha256(content).hexdigest()
+        return cls(1, task_id, model_id, prompt_digest, sampling, seed, identities, task_revision)
 
 
 @dataclass(frozen=True)

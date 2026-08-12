@@ -13,6 +13,8 @@ from experiment_kernel import (  # noqa: E402
     SchemaError,
     StageResult,
     StageStatus,
+    canonical_bytes,
+    canonical_digest,
     canonical_json,
     sha256_digest,
 )
@@ -22,6 +24,8 @@ class CanonicalTests(unittest.TestCase):
     def test_canonical_json_is_stable_compact_and_newline_terminated(self):
         self.assertEqual(canonical_json({"z": 1, "a": "π"}), '{"a":"π","z":1}\n')
         self.assertEqual(sha256_digest({"z": 1, "a": "π"})[:7], "sha256:")
+        self.assertEqual(canonical_bytes({"a": 1}), b'{"a":1}\n')
+        self.assertEqual(canonical_digest({"a": 1}), sha256_digest({"a": 1}))
 
 
 class ContractTests(unittest.TestCase):
@@ -36,12 +40,12 @@ class ContractTests(unittest.TestCase):
         with self.assertRaises(SchemaError):
             Candidate.from_dict({**first.to_dict(), "host": "machine"})
 
-    def test_candidate_identity_uses_only_portable_content_inputs(self):
+    def test_candidate_identity_is_deterministic_for_portable_content_inputs(self):
         fields = dict(
             task_id="task-1", model="model", prompt="go", sampling={"temperature": 0},
             seed=7, content_identities={"source": "sha256:" + "a" * 64},
         )
-        self.assertEqual(Candidate(schema_version=1, **fields).identity, Candidate(schema_version=2, **fields).identity)
+        self.assertEqual(Candidate(schema_version=1, **fields).identity, Candidate(schema_version=1, **fields).identity)
 
     def test_contracts_are_immutable_and_reject_unknown_or_non_json_values(self):
         candidate = Candidate(1, "task-1", "model", "go", {"temperature": 0}, 7, {})
@@ -57,6 +61,34 @@ class ContractTests(unittest.TestCase):
             Candidate(1, "task-1", "model", "go", {}, 7, {"/tmp/source": "sha256:" + "a" * 64})
         with self.assertRaises(SchemaError):
             Candidate(1, "task-1", "model", "go", {}, 7, {"user": "sha256:" + "a" * 64})
+
+    def test_versioned_contracts_reject_non_v1_versions(self):
+        with self.assertRaises(SchemaError):
+            Candidate(2, "task-1", "model", "go", {}, 7, {})
+        with self.assertRaises(SchemaError):
+            NamedSignal(2, "score", 1)
+
+    def test_candidate_rejects_nonportable_seed_data(self):
+        with self.assertRaises(SchemaError):
+            Candidate(1, "task-1", "model", "go", {}, {"nested": {"host": "machine"}}, {})
+        with self.assertRaises(SchemaError):
+            Candidate(1, "task-1", "model", "go", {}, ["/private/tmp"], {})
+
+    def test_candidate_create_is_deterministic_and_round_trippable(self):
+        first = Candidate.create(
+            "task-1", "rev-1", "model", "sha256:" + "b" * 64, {"temperature": 0}, 7,
+            b"response", {"source/main.c": b"int main(void) {}"},
+        )
+        second = Candidate.create(
+            "task-1", "rev-1", "model", "sha256:" + "b" * 64, {"temperature": 0}, 7,
+            b"response", {"source/main.c": b"int main(void) {}"},
+        )
+        self.assertEqual(first.candidate_id, second.candidate_id)
+        self.assertEqual(first, Candidate.from_dict(first.to_dict()))
+        with self.assertRaises(SchemaError):
+            Candidate.create("task-1", "rev-1", "model", "sha256:" + "b" * 64, {}, 7, b"x", {"/tmp/x": b"x"})
+        with self.assertRaises(SchemaError):
+            Candidate.create("task-1", "rev-1", "model", "sha256:" + "b" * 64, {}, 7, b"x", {"host": b"x"})
 
     def test_named_signal_is_schema_versioned_and_strictly_round_trips(self):
         signal = NamedSignal(1, "score", 0.9)

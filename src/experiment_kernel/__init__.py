@@ -1,5 +1,5 @@
 """Portable experiment kernel public API."""
-from .canonical import canonical_json, sha256_digest
+from .canonical import canonical_bytes, canonical_digest, canonical_json, sha256_digest
 from .contracts import (
     Candidate, CapabilityError, CheckpointArtifact, ExecutionEvidence,
     InfrastructureError, NamedSignal, OracleError, RunManifest, SchemaError,
@@ -7,7 +7,7 @@ from .contracts import (
 )
 
 __all__ = [
-    "canonical_json", "sha256_digest", "SchemaError", "CapabilityError", "OracleError",
+    "canonical_bytes", "canonical_digest", "canonical_json", "sha256_digest", "SchemaError", "CapabilityError", "OracleError",
     "InfrastructureError", "StageStatus", "TaskSpec", "Candidate", "StageResult",
     "ExecutionEvidence", "NamedSignal", "SignalVector", "CheckpointArtifact", "RunManifest",
 ]
