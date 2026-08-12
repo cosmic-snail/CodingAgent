@@ -30,10 +30,12 @@ def _id(value: Any, field: str) -> str:
 class CapabilityRequirement:
     os: Optional[str] = None
     features: FrozenSet[str] = frozenset()
+    protocol_version: str = "v1"
 
     def __post_init__(self) -> None:
         if self.os is not None:
             _id(self.os, "capability requirement os")
+        _id(self.protocol_version, "capability requirement protocol_version")
         object.__setattr__(self, "features", frozenset(_id(feature, "capability feature") for feature in self.features))
 
     def satisfied_by(self, manifest: "CapabilityManifest") -> bool:
@@ -79,10 +81,12 @@ class DeploymentReceipt:
 class HealthReport:
     healthy: bool
     protocol: str
+    protocol_version: str
 
     def __post_init__(self) -> None:
         if not isinstance(self.healthy, bool) or not isinstance(self.protocol, str) or not self.protocol:
             raise SchemaError("health report is invalid")
+        _id(self.protocol_version, "health protocol_version")
 
 
 @runtime_checkable
@@ -126,7 +130,7 @@ class _InventoryTarget:
     _health: HealthReport
     bundle: DeploymentBundle
     receipt: DeploymentReceipt
-    credentials_env: Optional[str] = None
+    credential_env: Optional[str] = None
 
     def capabilities(self) -> CapabilityManifest:
         return self._capabilities
@@ -178,7 +182,7 @@ def _manifest(data: Any) -> CapabilityManifest:
 
 def _target(data: Any) -> _InventoryTarget:
     required = {"target_id", "kind", "endpoint", "options", "capabilities", "health", "deployment"}
-    allowed = required | {"credentials_env"}
+    allowed = required | {"credential_env"}
     if not isinstance(data, Mapping) or set(data) - allowed or required - set(data):
         raise SchemaError("target has invalid fields")
     target_id, kind = _id(data["target_id"], "target_id"), data["kind"]
@@ -187,20 +191,22 @@ def _target(data: Any) -> _InventoryTarget:
     endpoint = data["endpoint"]
     _endpoint_scheme(endpoint)
     options = data["options"]
+    if not isinstance(options, Mapping):
+        raise SchemaError("target.options must be an object")
     try:
         options = _frozen_json(_plain_json(options), "target.options")
     except (SchemaError, TypeError, ValueError) as exc:
         raise SchemaError("target.options must be plain JSON") from exc
-    credentials_env = data.get("credentials_env")
-    if credentials_env is not None and (not isinstance(credentials_env, str) or not _ENV_RE.fullmatch(credentials_env)):
-        raise SchemaError("credentials_env must be an environment-variable reference")
-    health = _strict(data["health"], ("healthy", "protocol"), "health")
+    credential_env = data.get("credential_env")
+    if credential_env is not None and (not isinstance(credential_env, str) or not _ENV_RE.fullmatch(credential_env)):
+        raise SchemaError("credential_env must be an environment-variable reference")
+    health = _strict(data["health"], ("healthy", "protocol", "protocol_version"), "health")
     deployment = data["deployment"]
     if not isinstance(deployment, Mapping) or set(deployment) - {"bundle_digest", "receipt_bundle_digest"} or "bundle_digest" not in deployment:
         raise SchemaError("deployment has invalid fields")
     bundle = DeploymentBundle(deployment["bundle_digest"])
     receipt = DeploymentReceipt(deployment.get("receipt_bundle_digest", bundle.digest))
-    return _InventoryTarget(target_id, kind, endpoint, options, _manifest(data["capabilities"]), HealthReport(**health), bundle, receipt, credentials_env)
+    return _InventoryTarget(target_id, kind, endpoint, options, _manifest(data["capabilities"]), HealthReport(**health), bundle, receipt, credential_env)
 
 
 class TargetRegistry:
@@ -220,7 +226,7 @@ class TargetRegistry:
                 if name in {"capabilities", "health", "prepare"} and not callable(value):
                     raise SchemaError("target has invalid runtime methods")
             self._targets[target_id] = target
-        default = CapabilityRequirement("linux", frozenset({"asan", "verified_no_network"}))
+        default = CapabilityRequirement("linux", frozenset({"asan", "verified_no_network"}), "v1")
         self._requirements = {role: default for role in _ROLES}
         if requirements:
             for role, requirement in requirements.items():
@@ -236,7 +242,7 @@ class TargetRegistry:
         except (yaml.YAMLError, RecursionError) as exc:
             raise SchemaError("target inventory YAML is invalid") from exc
         if reject_unsafe and _contains_raw_secret(data):
-            raise SchemaError("target inventory contains a raw secret; use credentials_env")
+            raise SchemaError("target inventory contains a raw secret; use credential_env")
         data = _strict(data, ("targets",), "inventory")
         if not isinstance(data["targets"], list):
             raise SchemaError("inventory.targets must be a list")
@@ -268,6 +274,8 @@ class TargetRegistry:
         scheme = _endpoint_scheme(endpoint)
         if report.protocol != scheme:
             raise SchemaError(f"target {target_id} health protocol does not match endpoint")
+        if report.protocol_version != self._requirements[role].protocol_version:
+            raise SchemaError(f"target {target_id} health protocol version does not match requirement")
         if not isinstance(capabilities, CapabilityManifest) or not capabilities.current or not self._requirements[role].satisfied_by(capabilities):
             raise SchemaError(f"target {target_id} has stale or insufficient capabilities")
         bundle = _target_attribute(target, "bundle", "preflight")
@@ -313,7 +321,7 @@ def _endpoint_scheme(endpoint: Any) -> str:
         port = parsed.port  # force validation of non-numeric and out-of-range ports
     except ValueError as exc:
         raise SchemaError("target.endpoint must be an http(s) endpoint") from exc
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc or not hostname or "@" in parsed.netloc or port == 0:
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc or not hostname or "@" in parsed.netloc or parsed.query or parsed.fragment or port == 0:
         raise SchemaError("target.endpoint must be an http(s) endpoint without userinfo")
     return parsed.scheme
 
@@ -323,4 +331,4 @@ def _contains_raw_secret(value: Any, key: str = "") -> bool:
         return any(_contains_raw_secret(item, str(name)) for name, item in value.items())
     if isinstance(value, list):
         return any(_contains_raw_secret(item) for item in value)
-    return bool(key != "credentials_env" and _SECRET_RE.search(key) and value not in (None, ""))
+    return bool(key != "credential_env" and _SECRET_RE.search(key))

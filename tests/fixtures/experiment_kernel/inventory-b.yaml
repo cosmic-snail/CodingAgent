@@ -3,14 +3,14 @@ targets:
     kind: generation
     endpoint: https://b.example/generate
     options: {provider_path: /runtime/provider-b}
-    credentials_env: KERNEL_API_TOKEN
+    credential_env: KERNEL_API_TOKEN
     capabilities: {os: linux, features: [asan, verified_no_network], revision: cap-b}
-    health: {healthy: true, protocol: https}
+    health: {healthy: true, protocol: https, protocol_version: v1}
     deployment: {bundle_digest: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}
   - target_id: evaluation_current
     kind: evaluation
     endpoint: https://b.example/evaluate
     options: {provider: runtime-b}
     capabilities: {os: linux, features: [asan, verified_no_network], revision: cap-e-b}
-    health: {healthy: true, protocol: https}
+    health: {healthy: true, protocol: https, protocol_version: v1}
     deployment: {bundle_digest: sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb}

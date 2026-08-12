@@ -69,6 +69,20 @@ class KernelTargetTests(unittest.TestCase):
                 with self.subTest(port=port), self.assertRaises(SchemaError):
                     TargetRegistry.from_inventory(path)
 
+    def test_inventory_rejects_endpoint_query_fragment_and_nested_option_secrets(self):
+        source = (FIXTURES / "inventory-a.yaml").read_text()
+        with tempfile.TemporaryDirectory() as directory:
+            for name, replacement in (
+                ("query", "https://example.com?api_key=x"),
+                ("fragment", "https://example.com#secret"),
+                ("options-secret", "options: {workers: [ {api_key: x} ]}"),
+            ):
+                path = Path(directory) / f"inventory-{name}.yaml"
+                text = source.replace("https://a.example/generate", replacement, 1) if name != "options-secret" else source.replace("options: {model: local-a, nested: {items: [sealed]}}", replacement, 1)
+                path.write_text(text)
+                with self.subTest(name=name), self.assertRaises(SchemaError):
+                    TargetRegistry.from_inventory(path)
+
     def test_rejects_unknown_role_mismatch_and_unhealthy_or_stale_targets(self):
         registry = TargetRegistry.from_inventory(FIXTURES / "inventory-a.yaml")
         for target_id in ("unknown", "evaluation_current", "generation_stale", "generation_down", "generation_wrong_receipt"):
@@ -77,6 +91,13 @@ class KernelTargetTests(unittest.TestCase):
             spec["targets"]["generation"] = target_id
             with self.subTest(target_id=target_id), self.assertRaises(SchemaError):
                 registry.preflight(type(self.spec).from_dict(spec))
+
+    def test_preflight_rejects_protocol_version_mismatch(self):
+        registry = TargetRegistry.from_inventory(FIXTURES / "inventory-a.yaml")
+        target = registry.resolve("generation_current")
+        object.__setattr__(target, "_health", HealthReport(True, "https", "v2"))
+        with self.assertRaises(SchemaError):
+            registry.preflight(self.spec)
 
     def test_rejects_raw_secret_and_unsatisfied_capability_requirements(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -153,7 +174,7 @@ class KernelTargetTests(unittest.TestCase):
                 return CapabilityManifest("linux", frozenset({"asan", "verified_no_network"}), "v1")
 
             def health(self):
-                return HealthReport(True, "https")
+                return HealthReport(True, "https", "v1")
 
             def prepare(self, bundle):
                 return DeploymentReceipt(bundle.digest)
@@ -161,7 +182,7 @@ class KernelTargetTests(unittest.TestCase):
         spec = self.spec.to_dict()
         spec["targets"] = dict(spec["targets"])
         spec["targets"]["generation"] = "runtime-target"
-        for target in (RuntimeTarget("file:///tmp/target"), RuntimeTarget("ftp://target.example"), RuntimeTarget("bare-target"), RuntimeTarget("https://token@target.example"), RuntimeTarget("https://target.example:0"), RuntimeTarget("https://target.example:bad"), RuntimeTarget("https://target.example:99999")):
+        for target in (RuntimeTarget("file:///tmp/target"), RuntimeTarget("ftp://target.example"), RuntimeTarget("bare-target"), RuntimeTarget("https://token@target.example"), RuntimeTarget("https://target.example?api_key=x"), RuntimeTarget("https://target.example#secret"), RuntimeTarget("https://target.example:0"), RuntimeTarget("https://target.example:bad"), RuntimeTarget("https://target.example:99999")):
             with self.subTest(endpoint=target.endpoint):
                 evaluation = RuntimeTarget("https://target.example", target_id="evaluation_current")
                 evaluation.target_kind = "evaluation"

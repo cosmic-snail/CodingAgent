@@ -3,44 +3,44 @@ targets:
     kind: generation
     endpoint: https://a.example/generate
     options: {model: local-a, nested: {items: [sealed]}}
-    credentials_env: KERNEL_API_TOKEN
+    credential_env: KERNEL_API_TOKEN
     capabilities: {os: linux, features: [asan, verified_no_network], revision: cap-a}
-    health: {healthy: true, protocol: https}
+    health: {healthy: true, protocol: https, protocol_version: v1}
     deployment: {bundle_digest: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}
   - target_id: evaluation_current
     kind: evaluation
     endpoint: https://a.example/evaluate
     options: {workers: 2}
     capabilities: {os: linux, features: [asan, verified_no_network], revision: cap-e}
-    health: {healthy: true, protocol: https}
+    health: {healthy: true, protocol: https, protocol_version: v1}
     deployment: {bundle_digest: sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb}
   - target_id: generation_stale
     kind: generation
     endpoint: https://a.example/stale
     options: {}
     capabilities: {os: linux, features: [asan, verified_no_network], revision: cap-old, observed_revision: cap-new}
-    health: {healthy: true, protocol: https}
+    health: {healthy: true, protocol: https, protocol_version: v1}
     deployment: {bundle_digest: sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc}
   - target_id: generation_down
     kind: generation
     endpoint: https://a.example/down
     options: {}
     capabilities: {os: linux, features: [asan, verified_no_network], revision: cap-down}
-    health: {healthy: false, protocol: https}
+    health: {healthy: false, protocol: https, protocol_version: v1}
     deployment: {bundle_digest: sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd}
   - target_id: generation_incapable
     kind: generation
     endpoint: https://a.example/plain
     options: {}
     capabilities: {os: linux, features: [verified_no_network], revision: cap-plain}
-    health: {healthy: true, protocol: https}
+    health: {healthy: true, protocol: https, protocol_version: v1}
     deployment: {bundle_digest: sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee}
   - target_id: generation_wrong_receipt
     kind: generation
     endpoint: https://a.example/wrong-receipt
     options: {}
     capabilities: {os: linux, features: [asan, verified_no_network], revision: cap-receipt}
-    health: {healthy: true, protocol: https}
+    health: {healthy: true, protocol: https, protocol_version: v1}
     deployment:
       bundle_digest: sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
       receipt_bundle_digest: sha256:9999999999999999999999999999999999999999999999999999999999999999
