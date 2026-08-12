@@ -91,6 +91,7 @@ class ExecutionTarget(Protocol):
     target_kind: str
     endpoint: str
     options: Mapping[str, Any]
+    bundle: DeploymentBundle
 
     def capabilities(self) -> CapabilityManifest: ...
     def health(self) -> HealthReport: ...
@@ -209,15 +210,15 @@ class TargetRegistry:
     def __init__(self, targets: Tuple[ExecutionTarget, ...], requirements: Optional[Mapping[str, CapabilityRequirement]] = None):
         self._targets: Dict[str, ExecutionTarget] = {}
         for target in targets:
-            target_id = _target_attribute(target, "target_id")
-            target_kind = _target_attribute(target, "target_kind")
+            target_id = _target_attribute(target, "target_id", "registering")
+            target_kind = _target_attribute(target, "target_kind", "registering")
             if not isinstance(target_id, str) or not isinstance(target_kind, str):
                 raise SchemaError("target has invalid runtime attributes")
             target_id = _id(target_id, "target_id")
             if target_kind not in _ROLES or target_id in self._targets:
                 raise SchemaError("duplicate or invalid target")
-            for name in ("endpoint", "options", "capabilities", "health", "prepare"):
-                value = _target_attribute(target, name)
+            for name in ("endpoint", "options", "bundle", "capabilities", "health", "prepare"):
+                value = _target_attribute(target, name, "registering")
                 if name in {"capabilities", "health", "prepare"} and not callable(value):
                     raise SchemaError("target has invalid runtime methods")
             self._targets[target_id] = target
@@ -257,16 +258,13 @@ class TargetRegistry:
 
     def _bind(self, role: str, target_id: str) -> TargetBinding:
         target = self.resolve(target_id)
-        target_kind = _target_attribute(target, "target_kind")
-        endpoint = _target_attribute(target, "endpoint")
-        options = _target_attribute(target, "options")
+        target_kind = _target_attribute(target, "target_kind", "preflight")
+        endpoint = _target_attribute(target, "endpoint", "preflight")
+        options = _target_attribute(target, "options", "preflight")
         if target_kind != role:
             raise SchemaError(f"target {target_id} is not a {role} target")
-        try:
-            report = target.health()
-            capabilities = target.capabilities()
-        except (AttributeError, TypeError) as exc:
-            raise SchemaError(f"target {target_id} has invalid runtime methods") from exc
+        report = _target_call(target, "health", target_id)
+        capabilities = _target_call(target, "capabilities", target_id)
         if not isinstance(report, HealthReport) or not report.healthy:
             raise SchemaError(f"target {target_id} is unhealthy")
         scheme = urlparse(endpoint if isinstance(endpoint, str) else "").scheme
@@ -274,13 +272,10 @@ class TargetRegistry:
             raise SchemaError(f"target {target_id} health protocol does not match endpoint")
         if not isinstance(capabilities, CapabilityManifest) or not capabilities.current or not self._requirements[role].satisfied_by(capabilities):
             raise SchemaError(f"target {target_id} has stale or insufficient capabilities")
-        bundle = _target_attribute(target, "bundle")
+        bundle = _target_attribute(target, "bundle", "preflight")
         if not isinstance(bundle, DeploymentBundle):
             raise SchemaError(f"target {target_id} has no expected deployment bundle")
-        try:
-            receipt = target.prepare(bundle)
-        except (AttributeError, TypeError) as exc:
-            raise SchemaError(f"target {target_id} cannot prepare expected deployment bundle") from exc
+        receipt = _target_call(target, "prepare", target_id, bundle)
         if not isinstance(receipt, DeploymentReceipt) or receipt.bundle_digest != bundle.digest:
             raise SchemaError(f"target {target_id} has no valid deployment receipt")
         try:
@@ -290,11 +285,25 @@ class TargetRegistry:
         return TargetBinding(role, target.target_id, target_kind, endpoint, sealed_options, capabilities, bundle, receipt)
 
 
-def _target_attribute(target: object, name: str) -> Any:
+def _target_attribute(target: object, name: str, operation: str) -> Any:
     try:
         return getattr(target, name)
-    except AttributeError as exc:
-        raise SchemaError(f"target is missing {name}") from exc
+    except (SchemaError, CapabilityError):
+        raise
+    except Exception as exc:
+        raise SchemaError(f"target {operation} failed while accessing {name}") from exc
+
+
+def _target_call(target: ExecutionTarget, name: str, target_id: str, *args: Any) -> Any:
+    method = _target_attribute(target, name, "preflight")
+    if not callable(method):
+        raise SchemaError(f"target {target_id} has non-callable {name}")
+    try:
+        return method(*args)
+    except (SchemaError, CapabilityError):
+        raise
+    except Exception as exc:
+        raise SchemaError(f"target {target_id} preflight {name} failed") from exc
 
 
 def _contains_raw_secret(value: Any, key: str = "") -> bool:

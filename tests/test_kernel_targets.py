@@ -11,7 +11,9 @@ sys.path.insert(0, str(REPO / "src"))
 from experiment_kernel.contracts import SchemaError  # noqa: E402
 from experiment_kernel.contracts import Candidate  # noqa: E402
 from experiment_kernel.spec import load_experiment_spec  # noqa: E402
-from experiment_kernel.targets import TargetRegistry  # noqa: E402
+from experiment_kernel.targets import (  # noqa: E402
+    CapabilityManifest, DeploymentBundle, DeploymentReceipt, HealthReport, TargetRegistry,
+)
 
 
 FIXTURES = REPO / "tests" / "fixtures" / "experiment_kernel"
@@ -83,6 +85,58 @@ class KernelTargetTests(unittest.TestCase):
     def test_registry_rejects_malformed_runtime_target_without_attribute_error(self):
         with self.assertRaises(SchemaError):
             TargetRegistry((object(),))
+
+    def test_preflight_normalizes_unexpected_target_health_and_endpoint_errors(self):
+        class ExplodingTarget:
+            target_id = "exploding"
+            target_kind = "generation"
+            options = {}
+            bundle = DeploymentBundle("sha256:" + "1" * 64)
+            _endpoint_reads = 0
+
+            @property
+            def endpoint(self):
+                self._endpoint_reads += 1
+                if self._endpoint_reads > 1:
+                    raise ValueError("endpoint failure")
+                return "https://target.example/generate"
+
+            def capabilities(self):
+                return CapabilityManifest("linux", frozenset({"asan", "verified_no_network"}), "v1")
+
+            def health(self):
+                raise RuntimeError("health failure")
+
+            def prepare(self, bundle):
+                return DeploymentReceipt(bundle.digest)
+
+        registry = TargetRegistry((ExplodingTarget(),))
+        spec = self.spec.to_dict()
+        spec["targets"] = dict(spec["targets"])
+        spec["targets"]["generation"] = "exploding"
+        with self.assertRaises(SchemaError):
+            registry.preflight(type(self.spec).from_dict(spec))
+
+        class HealthExplodingTarget:
+            target_id = "health-exploding"
+            target_kind = "generation"
+            endpoint = "https://target.example/generate"
+            options = {}
+            bundle = DeploymentBundle("sha256:" + "2" * 64)
+
+            def capabilities(self):
+                return CapabilityManifest("linux", frozenset({"asan", "verified_no_network"}), "v1")
+
+            def health(self):
+                raise RuntimeError("health failure")
+
+            def prepare(self, bundle):
+                return DeploymentReceipt(bundle.digest)
+
+        registry = TargetRegistry((HealthExplodingTarget(),))
+        spec["targets"]["generation"] = "health-exploding"
+        with self.assertRaises(SchemaError):
+            registry.preflight(type(self.spec).from_dict(spec))
 
 
 if __name__ == "__main__":
