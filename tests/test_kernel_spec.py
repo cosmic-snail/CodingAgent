@@ -43,6 +43,18 @@ class ExperimentSpecTests(unittest.TestCase):
         with self.assertRaises(SchemaError):
             self.load(FIXTURE.read_text().replace("development: pilot", "development: test"))
 
+    def test_requires_generation_and_evaluation_targets(self):
+        for target in ("generation", "evaluation"):
+            with self.subTest(target=target), self.assertRaises(SchemaError):
+                self.load(FIXTURE.read_text().replace("  {}: {}_current".format(target, target), "  {}: null".format(target)))
+
+    def test_training_plan_and_training_target_are_present_or_absent_together(self):
+        source = FIXTURE.read_text()
+        with self.assertRaises(SchemaError):
+            self.load(source.replace("  training: null", "  training: trainer_current"))
+        with self.assertRaises(SchemaError):
+            self.load(source.replace("training_plan: null", "training_plan: train_plan/v1"))
+
     def test_artifact_policy_is_a_strict_logical_store_declaration(self):
         self.assertEqual(load_experiment_spec(FIXTURE).artifact_policy["store"], "local_evidence")
         with self.assertRaises(SchemaError):
@@ -58,6 +70,21 @@ class ExperimentSpecTests(unittest.TestCase):
         for addition in cases:
             with self.subTest(addition=addition), self.assertRaises(SchemaError):
                 self.load(FIXTURE.read_text() + addition + "\n")
+
+    def test_rejects_duplicate_yaml_keys_before_overwrite(self):
+        duplicate = FIXTURE.read_text().replace(
+            "targets:\n", "targets:\n  generation: https://forbidden.example\n",
+        )
+        with self.assertRaises(SchemaError):
+            self.load(duplicate)
+
+    def test_rejects_recursive_yaml_alias_as_schema_error(self):
+        source = FIXTURE.read_text().replace(
+            "artifact_policy:\n  store: local_evidence",
+            "artifact_policy: &policy\n  store: local_evidence\n  loop: *policy",
+        )
+        with self.assertRaises(SchemaError):
+            self.load(source)
 
     def test_raw_byte_changes_change_source_digest(self):
         with tempfile.TemporaryDirectory() as directory:

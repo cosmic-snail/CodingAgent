@@ -7,7 +7,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, ClassVar, Mapping
+from typing import Any, ClassVar, Dict, Mapping, Optional, Set, Tuple, Union
 
 import yaml
 
@@ -20,6 +20,36 @@ _DEPLOYMENT_KEYS = frozenset({
 })
 _URL_RE = re.compile(r"(?:https?|ssh)://", re.IGNORECASE)
 _IP_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_.-])(?:\d{1,3}\.){3}\d{1,3}(?![A-Za-z0-9_.-])")
+_MAX_NESTING = 100
+
+
+class _ExperimentLoader(yaml.SafeLoader):
+    """Safe YAML loader that also rejects duplicate mapping keys."""
+
+
+def _construct_mapping(loader, node, deep=False):
+    mapping = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        try:
+            duplicate = key in mapping
+        except TypeError as exc:
+            raise yaml.constructor.ConstructorError(
+                "while constructing a mapping", node.start_mark,
+                "found an unhashable key", key_node.start_mark,
+            ) from exc
+        if duplicate:
+            raise yaml.constructor.ConstructorError(
+                "while constructing a mapping", node.start_mark,
+                "found a duplicate key", key_node.start_mark,
+            )
+        mapping[key] = loader.construct_object(value_node, deep=deep)
+    return mapping
+
+
+_ExperimentLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_mapping,
+)
 
 
 def _logical_id(value: Any, field_name: str) -> str:
@@ -31,18 +61,36 @@ def _logical_id(value: Any, field_name: str) -> str:
     return value
 
 
-def _reject_portable(value: Any, field_name: str) -> None:
+def _reject_portable(value: Any, field_name: str, visiting: Optional[Set[int]] = None, depth: int = 0) -> None:
+    if depth > _MAX_NESTING:
+        raise SchemaError(f"{field_name} is nested too deeply")
+    if visiting is None:
+        visiting = set()
     if isinstance(value, Mapping):
-        for key, item in value.items():
-            if not isinstance(key, str):
-                raise SchemaError(f"{field_name} keys must be strings")
-            if key.lower() in _DEPLOYMENT_KEYS:
-                raise SchemaError(f"{field_name} must not contain deployment metadata")
-            _reject_portable(key, field_name)
-            _reject_portable(item, field_name)
+        object_id = id(value)
+        if object_id in visiting:
+            raise SchemaError(f"{field_name} must not contain recursive YAML aliases")
+        visiting.add(object_id)
+        try:
+            for key, item in value.items():
+                if not isinstance(key, str):
+                    raise SchemaError(f"{field_name} keys must be strings")
+                if key.lower() in _DEPLOYMENT_KEYS:
+                    raise SchemaError(f"{field_name} must not contain deployment metadata")
+                _reject_portable(key, field_name, visiting, depth + 1)
+                _reject_portable(item, field_name, visiting, depth + 1)
+        finally:
+            visiting.remove(object_id)
     elif isinstance(value, (list, tuple)):
-        for item in value:
-            _reject_portable(item, field_name)
+        object_id = id(value)
+        if object_id in visiting:
+            raise SchemaError(f"{field_name} must not contain recursive YAML aliases")
+        visiting.add(object_id)
+        try:
+            for item in value:
+                _reject_portable(item, field_name, visiting, depth + 1)
+        finally:
+            visiting.remove(object_id)
     elif isinstance(value, str):
         if value.startswith(("/", "\\")) or re.match(r"[A-Za-z]:[\\/]", value):
             raise SchemaError(f"{field_name} must not contain absolute paths")
@@ -58,18 +106,20 @@ def _reject_portable(value: Any, field_name: str) -> None:
 
 @dataclass(frozen=True)
 class TargetBindings:
-    generation: str | None
-    evaluation: str | None
-    training: str | None
-    FIELDS: ClassVar[tuple[str, ...]] = ("generation", "evaluation", "training")
+    generation: Optional[str]
+    evaluation: Optional[str]
+    training: Optional[str]
+    FIELDS: ClassVar[Tuple[str, ...]] = ("generation", "evaluation", "training")
 
     def __post_init__(self) -> None:
         for name in self.FIELDS:
             value = getattr(self, name)
             if value is not None:
                 object.__setattr__(self, name, _logical_id(value, f"targets.{name}"))
+        if self.generation is None or self.evaluation is None:
+            raise SchemaError("generation and evaluation targets must be logical IDs")
 
-    def to_dict(self) -> dict[str, str | None]:
+    def to_dict(self) -> Dict[str, Optional[str]]:
         return {name: getattr(self, name) for name in self.FIELDS}
 
     @classmethod
@@ -79,10 +129,10 @@ class TargetBindings:
 
 @dataclass(frozen=True)
 class SplitBindings:
-    train: str | None
-    development: str | None
-    held_out: str | None
-    FIELDS: ClassVar[tuple[str, ...]] = ("train", "development", "held_out")
+    train: Optional[str]
+    development: Optional[str]
+    held_out: Optional[str]
+    FIELDS: ClassVar[Tuple[str, ...]] = ("train", "development", "held_out")
 
     def __post_init__(self) -> None:
         values = []
@@ -95,7 +145,7 @@ class SplitBindings:
         if len(values) != len(set(values)):
             raise SchemaError("non-null split bindings must be pairwise disjoint")
 
-    def to_dict(self) -> dict[str, str | None]:
+    def to_dict(self) -> Dict[str, Optional[str]]:
         return {name: getattr(self, name) for name in self.FIELDS}
 
     @classmethod
@@ -116,12 +166,12 @@ class ExperimentSpec:
     task_release: str
     generation_plan: str
     evaluation_plan: str
-    training_plan: str | None
+    training_plan: Optional[str]
     targets: TargetBindings
     splits: SplitBindings
     artifact_policy: Mapping[str, str]
     source_digest: str = field(init=False, repr=False, compare=False, default="")
-    FIELDS: ClassVar[tuple[str, ...]] = (
+    FIELDS: ClassVar[Tuple[str, ...]] = (
         "schema_version", "experiment_id", "domain_profile", "task_release",
         "generation_plan", "evaluation_plan", "training_plan", "targets", "splits",
         "artifact_policy",
@@ -135,9 +185,11 @@ class ExperimentSpec:
             object.__setattr__(self, "training_plan", _logical_id(self.training_plan, "training_plan"))
         if not isinstance(self.targets, TargetBindings) or not isinstance(self.splits, SplitBindings):
             raise SchemaError("targets and splits must be binding objects")
+        if (self.training_plan is None) != (self.targets.training is None):
+            raise SchemaError("training_plan and targets.training must be present or absent together")
         object.__setattr__(self, "artifact_policy", _artifact_policy(self.artifact_policy))
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> Dict[str, Any]:
         return {
             "schema_version": self.schema_version, "experiment_id": self.experiment_id,
             "domain_profile": self.domain_profile, "task_release": self.task_release,
@@ -159,11 +211,11 @@ class ExperimentSpec:
         )
 
 
-def load_experiment_spec(path: str | Path) -> ExperimentSpec:
+def load_experiment_spec(path: Union[str, Path]) -> ExperimentSpec:
     """Load one YAML declaration and retain a digest of its exact source bytes."""
     raw = Path(path).read_bytes()
     try:
-        data = yaml.safe_load(raw)
+        data = yaml.load(raw, Loader=_ExperimentLoader)
     except yaml.YAMLError as exc:
         raise SchemaError("experiment YAML is invalid") from exc
     spec = ExperimentSpec.from_dict(data)
