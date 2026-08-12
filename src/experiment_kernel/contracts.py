@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import hashlib
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from types import MappingProxyType
 from typing import Any, ClassVar, Mapping, Sequence
@@ -299,15 +299,17 @@ class StageResult:
     stage: str
     status: StageStatus
     detail: str | None = None
-    FIELDS: ClassVar[tuple[str, ...]] = ("schema_version", "stage", "status", "detail")
+    payload: Mapping[str, Any] = field(default_factory=dict)
+    FIELDS: ClassVar[tuple[str, ...]] = ("schema_version", "stage", "status", "detail", "payload")
     def __post_init__(self):
         object.__setattr__(self, "schema_version", _version(self.schema_version)); object.__setattr__(self, "stage", _identifier(self.stage, "stage"))
         try: object.__setattr__(self, "status", StageStatus(self.status))
         except ValueError as exc: raise SchemaError("status is invalid") from exc
         if self.detail is not None and not isinstance(self.detail, str): raise SchemaError("detail must be a string or null")
+        object.__setattr__(self, "payload", _mapping(self.payload, "payload"))
     @property
     def is_candidate_failure(self): return self.status is StageStatus.FAIL
-    def to_dict(self): return {"schema_version": self.schema_version, "stage": self.stage, "status": self.status.value, "detail": self.detail}
+    def to_dict(self): return {"schema_version": self.schema_version, "stage": self.stage, "status": self.status.value, "detail": self.detail, "payload": _plain_json(self.payload)}
     @classmethod
     def from_dict(cls, data): data = _strict(data, cls.FIELDS, "StageResult"); return cls(**data)
 

@@ -53,14 +53,27 @@ class KernelProfileTests(unittest.TestCase):
     def test_general_c_derives_baseline_namespaced_signals(self):
         evidence = ExecutionEvidence(
             1, "sha256:" + "a" * 64,
-            (StageResult(1, "compile", StageStatus.PASS), StageResult(1, "functional", StageStatus.FAIL)),
+            (
+                StageResult(1, "compile", StageStatus.PASS),
+                StageResult(1, "functional", StageStatus.FAIL, payload={"passed_tests": 3, "total_tests": 4}),
+            ),
         )
         signals = {signal.name: signal.value for signal in GeneralCProfile().derive_domain_signals(evidence)}
         self.assertEqual(signals, {
             "general_c/Compile@1": 1.0,
             "general_c/Functional@1": 0.0,
-            "general_c/TestPassRate": 0.0,
+            "general_c/TestPassRate": 0.75,
         })
+
+    def test_general_c_rejects_functional_evidence_without_valid_test_counts(self):
+        profile = GeneralCProfile()
+        candidate_id = "sha256:" + "a" * 64
+        for payload in ({}, {"passed_tests": 4, "total_tests": 3}, {"passed_tests": True, "total_tests": 1}):
+            with self.subTest(payload=payload), self.assertRaises(SchemaError):
+                profile.derive_domain_signals(ExecutionEvidence(
+                    1, candidate_id,
+                    (StageResult(1, "functional", StageStatus.FAIL, payload=payload),),
+                ))
 
     def test_registry_rejects_duplicate_and_unknown_profiles(self):
         registry = ProfileRegistry()

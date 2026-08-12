@@ -142,6 +142,13 @@ class ContractTests(unittest.TestCase):
         self.assertTrue(failure.is_candidate_failure)
         self.assertFalse(infrastructure.is_candidate_failure)
 
+    def test_stage_result_payload_is_versioned_json_and_round_trips(self):
+        result = StageResult(1, "functional", StageStatus.FAIL, "three failed", {"passed_tests": 3, "total_tests": 4})
+        self.assertEqual(result, StageResult.from_dict(result.to_dict()))
+        self.assertEqual(result.payload["passed_tests"], 3)
+        with self.assertRaises(SchemaError):
+            StageResult(1, "functional", StageStatus.FAIL, payload={"count": object()})
+
     def test_profile_contract_values_are_versioned_and_round_trip(self):
         oracle = OracleSpec(1, "functional")
         stage = StageSpec(1, "functional")
