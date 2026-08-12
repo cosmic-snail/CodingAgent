@@ -74,6 +74,18 @@ class ContractTests(unittest.TestCase):
         with self.assertRaises(SchemaError):
             Candidate(1, "task-1", "model", "go", {}, ["/private/tmp"], {})
 
+    def test_candidate_rejects_windows_and_unc_paths_in_identity_inputs(self):
+        with self.assertRaises(SchemaError):
+            Candidate(1, "task-1", "model", "go", {"workdir": r"C:\\Users\\alice\\repo"}, 7, {})
+        with self.assertRaises(SchemaError):
+            Candidate(1, "task-1", "model", "go", {}, [r"\\\\server\\share"], {})
+
+    def test_candidate_model_and_prompt_reject_deployment_paths(self):
+        with self.assertRaises(SchemaError):
+            Candidate(1, "task-1", "/Users/alice/model", "go", {}, 7, {})
+        with self.assertRaises(SchemaError):
+            Candidate(1, "task-1", "model", r"C:\\Users\\alice\\prompt", {}, 7, {})
+
     def test_candidate_create_is_deterministic_and_round_trippable(self):
         first = Candidate.create(
             "task-1", "rev-1", "model", "sha256:" + "b" * 64, {"temperature": 0}, 7,

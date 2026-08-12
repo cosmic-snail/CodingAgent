@@ -87,12 +87,16 @@ def _identifier(value: Any, field: str) -> str:
 
 def _logical_path(value: Any, field: str = "path") -> str:
     value = _text(value, field)
-    if value.startswith(("/", "\\")) or "\\" in value:
+    if _is_absolute_path(value) or "\\" in value:
         raise SchemaError(f"{field} must be a safe logical path")
     parts = value.split("/")
     if any(not part or part in {".", ".."} for part in parts):
         raise SchemaError(f"{field} must be a safe logical path")
     return value
+
+
+def _is_absolute_path(value: str) -> bool:
+    return value.startswith(("/", "\\")) or bool(re.match(r"[A-Za-z]:[\\/]", value))
 
 
 def _digest(value: Any, field: str = "digest") -> str:
@@ -116,13 +120,13 @@ def _reject_nonportable_data(value: Any, field: str) -> None:
                 raise SchemaError(f"{field} keys must be strings")
             if key.lower() in {"host", "address", "user"}:
                 raise SchemaError(f"{field} must not contain deployment metadata")
-            if key.startswith(("/", "\\")):
+            if _is_absolute_path(key):
                 raise SchemaError(f"{field} must not contain absolute paths")
             _reject_nonportable_data(item, field)
     elif isinstance(value, (list, tuple)):
         for item in value:
             _reject_nonportable_data(item, field)
-    elif isinstance(value, str) and value.startswith(("/", "\\")):
+    elif isinstance(value, str) and _is_absolute_path(value):
         raise SchemaError(f"{field} must not contain absolute paths")
 
 
@@ -169,6 +173,8 @@ class Candidate:
         object.__setattr__(self, "task_id", _identifier(self.task_id, "task_id"))
         object.__setattr__(self, "model", _text(self.model, "model"))
         object.__setattr__(self, "prompt", _text(self.prompt, "prompt"))
+        _reject_nonportable_data(self.model, "model")
+        _reject_nonportable_data(self.prompt, "prompt")
         object.__setattr__(self, "sampling", _mapping(self.sampling, "sampling"))
         _reject_nonportable_data(self.sampling, "sampling")
         object.__setattr__(self, "seed", _frozen_json(self.seed, "seed"))
