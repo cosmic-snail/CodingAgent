@@ -76,9 +76,11 @@ class KernelTargetTests(unittest.TestCase):
                 ("query", "https://example.com?api_key=x"),
                 ("fragment", "https://example.com#secret"),
                 ("options-secret", "options: {workers: [ {api_key: x} ]}"),
+                ("options-secret-list", "options: {token: [leaked]}"),
+                ("options-nested-env", "options: {nested: {credential_env: LEAKED}}"),
             ):
                 path = Path(directory) / f"inventory-{name}.yaml"
-                text = source.replace("https://a.example/generate", replacement, 1) if name != "options-secret" else source.replace("options: {model: local-a, nested: {items: [sealed]}}", replacement, 1)
+                text = source.replace("options: {model: local-a, nested: {items: [sealed]}}", replacement, 1) if name.startswith("options") else source.replace("https://a.example/generate", replacement, 1)
                 path.write_text(text)
                 with self.subTest(name=name), self.assertRaises(SchemaError):
                     TargetRegistry.from_inventory(path)

@@ -241,11 +241,20 @@ class TargetRegistry:
             data = yaml.load(raw, Loader=_ExperimentLoader)
         except (yaml.YAMLError, RecursionError) as exc:
             raise SchemaError("target inventory YAML is invalid") from exc
-        if reject_unsafe and _contains_raw_secret(data):
-            raise SchemaError("target inventory contains a raw secret; use credential_env")
         data = _strict(data, ("targets",), "inventory")
         if not isinstance(data["targets"], list):
             raise SchemaError("inventory.targets must be a list")
+        if reject_unsafe:
+            for target in data["targets"]:
+                if not isinstance(target, Mapping):
+                    continue
+                credential_env = target.get("credential_env")
+                if credential_env is not None and (not isinstance(credential_env, str) or not _ENV_RE.fullmatch(credential_env)):
+                    raise SchemaError("credential_env must be an environment-variable reference")
+                untrusted = dict(target)
+                untrusted.pop("credential_env", None)
+                if _contains_raw_secret(untrusted):
+                    raise SchemaError("target inventory contains a raw secret; use credential_env")
         return cls(tuple(_target(item) for item in data["targets"]), requirements)
 
     def resolve(self, target_id: str) -> ExecutionTarget:
@@ -327,8 +336,10 @@ def _endpoint_scheme(endpoint: Any) -> str:
 
 
 def _contains_raw_secret(value: Any, key: str = "") -> bool:
+    if key and _SECRET_RE.search(key):
+        return True
     if isinstance(value, Mapping):
         return any(_contains_raw_secret(item, str(name)) for name, item in value.items())
     if isinstance(value, list):
         return any(_contains_raw_secret(item) for item in value)
-    return bool(key != "credential_env" and _SECRET_RE.search(key))
+    return False
