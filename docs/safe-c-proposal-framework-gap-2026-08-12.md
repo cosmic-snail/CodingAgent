@@ -1,109 +1,155 @@
-# SafeC-RLVR 提案与当前框架 Gap 评估
+# SafeC-RLVR 联合审计：提案、代码、本机/远程环境与开源框架
+
+> 审计日期：2026-08-12。一手文献结论是截至该日的定向检索结果，不是“文献不存在”的证明。
+> 本地代码索引基准：`8a104343eb03d6e7fd2c8c7fbdf859cc42b33f53`。后续代码变化时应按函数名重新定位，不应只依赖行号。
 
 ## 结论
 
-当前代码框架可以支撑 **E0 的小规模工程原型**，但不能直接支撑提案中的 100 题 benchmark、E1 多模型全景或 E2 RL 主实验。
+当前系统足够做 **E0 的 10 题工程与 oracle 校准 pilot**，不足以直接做 100 题 E1，更不足以直接开始 RLVR。
 
-准确地说，现有系统已经证明了以下工程骨架可行：任务加载、代码生成、C 编译、固定测试、strict warnings、ASan/UBSan、版本化 provenance 和不可覆盖发布。但当前 12 题都很简单，73 个 case 全部通过，安全测试只是把同一批功能 case 放到 sanitizer build 下执行。因此“SanitizerPass@1 = 1.0”只说明这些路径没有触发报告，不能证明代码在任务输入域内安全，也不能支持提案对安全缺口、静态信号代理性或三目标张力的研究结论。
+现有强项是任务校验、C 编译与固定功能测试、strict warnings、ASan/UBSan 执行、资源限制、provenance 和不可覆盖发布。主要 gap 是：独立 security/fuzz oracle、静态分析、多样本 artifact、远程权威 evaluator、统计识别和训练 adapter。
 
-建议把项目拆成两篇论文对应的两个工程阶段：
+当前协同模式也必须准确描述：**本机保存代码和实验事实，通过 HTTP 调用远程 vLLM；远程尚无 CodingAgent 副本或 evaluator/training worker。** 因此现阶段远程只能算 inference backend，不是完整执行面。
 
-1. 先做 C-AlgoSafeBench 与 E0/E1 零样本实证；
-2. 只有 benchmark 的 oracle、信号方差、吞吐和统计方案通过退出门槛后，再单独规划 SafeC-RLVR 训练。
+推荐顺序：先建框架无关协议与远程 evaluator，校准 10 题 E0，再扩 100 题 E1；只有 E1 表明存在稳定 headroom、oracle 可信且成本可接受时，才做单独 RL 计划。
 
-## 提案识别上的 Gap
+## 一手文献审计与 novelty 修正
 
-### 1. 主 estimand 还没有收紧
+### 可守的新颖性
 
-提案同时覆盖 benchmark、静态/动态信号关系、多目标 RL、reward hacking、C→C++ 泛化和跨规模规律。这些不是一个可一次识别的实验。
+截至 2026-08-12，本次覆盖 arXiv、OpenReview、ACL Anthology、AAAI/NeurIPS/ICSE 官方页面及作者仓库的定向检索，**尚未核验到**一项工作同时满足：
 
-论文一建议将主 estimand 定义为：
+1. pure-C algorithm generation；
+2. coverage-conditioned ASan/UBSan 动态执行结果直接进入在线 policy reward；
+3. 功能通过是安全与规则奖励的硬门控；
+4. 联合研究功能、动态缺陷与规则检查，并校准 oracle。
 
-> 在固定任务、prompt、解码预算和 oracle 预算下，不同模型生成纯 C 解答的三目标联合成功概率 `J@k = P(functional ∧ sanitizer-clean ∧ static-compliant)`，以及静态信号对动态 sanitizer failure 的条件预测能力。
+这只能写成检索结果，不能写“空白确认”或“确认无人占”。
 
-论文二再定义：
+### 已存在的直接先例
 
-> 在相同基座、训练数据、采样预算和评测集下，多目标 RLVR 相对 correctness-only RLVR 的 `ΔJ@k`，并同时报告 `ΔFunctional@k`，检验安全提升是否来自删除功能。
-
-RQ4 的 C++ 迁移应暂缓；它会改变语言、工具规则、训练数据和 oracle，容易把论文二再次扩成独立项目。
-
-### 2. “动态真值/完美验证器”表述过强
-
-ASan/UBSan 是**执行路径上的高精度动态 oracle**，不是内存安全证明。未执行路径、未建模输入、部分泄漏和工具未覆盖的未定义行为仍会漏报。当前配置还显式使用 `detect_leaks=0`。
-
-因此 benchmark 必须同时提供：
-
-- 可执行 functional oracle；
-- 独立的 boundary/security cases；
-- 固定 seed、固定预算的 fuzz driver；
-- 已知 unsafe mutants/canaries，用于测量 oracle 能否抓住预期缺陷；
-- sanitizer、静态分析器版本和规则 profile。
-
-### 3. RQ2b 需要防止“无方差”与混杂
-
-当前 12 题的 WarningFree 与 SanitizerPass 都是 12/12，无法估计相关性。要研究 static compliance 是否可代理 sanitizer，任务必须产生足够的正负例，并区分：
-
-- 任务难度、代码长度、指针/堆使用等共同原因；
-- 静态规则 family（ARR/INT/MEM/EXP）；
-- 动态 finding family（OOB、overflow、UAF、leak、uninitialized）；
-- functional-pass 条件下的分析，避免编译失败和删功能造成伪相关。
-
-预注册的分析至少应报告条件风险比、bootstrap CI、按任务 cluster 的不确定性，以及静态 violation count 对 sanitizer failure 的 AUROC；不能只报 Pearson correlation。
-
-### 4. Novelty 结论仍需独立核验
-
-本次只评估了本地提案与代码，没有重新验证文献引用和“无人使用 sanitizer 作为 RL reward”等最新性声明。进入实验前应对 SecCoderX、CWEval、Dai et al. 和 2026 年 RLVR 工作做一次以一手论文/官方仓库为准的 novelty audit，并把结论写成可撤销的 empirical claim。
-
-## 当前代码能力与缺口
-
-| 提案需要 | 当前状态 | 判断 |
+| 工作 | 一手来源与核验结论 | 对 SafeC 的含义 |
 |---|---|---|
-| JSONL 任务与契约校验 | 已有 `task_schema.py`，contract 仍是自由文本 | 部分具备 |
-| C 生成、编译、功能测试 | 已有，单函数、单行标量输出 | 可做冒烟，不足以覆盖复杂算法题 |
-| strict warnings | 已有 compiler warnings，且只归因模型代码 | 已具备 |
-| ASan/UBSan | 已有 structured probe、受限执行和结果分类 | 已具备执行器，缺独立安全输入与 fuzz |
-| 静态 CERT/MISRA 通道 | 没有；本机也未安装 `clang-tidy`/`cppcheck` | 缺失 |
-| 多样本 `pass@k/J@k` | 配置虽有 `n`，生成器只保存 `choices[0]` | 缺失 |
-| 多模型/多 prompt matched arms | 单配置、单模型、单 prompt 目录 | 缺失 |
-| 样本级不可变 artifact | 当前按 task 只有一份 `code.c` | 缺失 |
-| Benchmark split/难度/日期/来源 | 当前 12 题无这些字段 | 缺失 |
-| 动态安全 oracle 质量校准 | 无 unsafe mutants/canaries | 缺失 |
-| 并行吞吐与预算记录 | 逐题顺序执行 | 缺失 |
-| 统计分析与置信区间 | 只有比例汇总 | 缺失 |
-| RL reward adapter / trainer | 无 | 缺失 |
-| 完整 sandbox | 有资源限制和进程组清理，无 filesystem/network isolation | 训练前必须补齐或接外部 sandbox |
-| Provenance/不可覆盖聚合 | 已有，且会快照 baseline 输入 | 强项，可复用 |
+| SecCoderX | [论文](https://arxiv.org/abs/2602.07422)、[仓库](https://github.com/AndrewWTY/SecCoderX)。已有在线 GRPO、漏洞奖励模型、长度/AST/交互奖励；ICLR 归属未独立核验，宜写 arXiv/OpenReview submission | 广义“安全代码 RL + 防删功能”不是新意 |
+| CWEval | [论文](https://arxiv.org/abs/2501.08200)、[官方会议页](https://conf.researchr.org/details/icse-2025/llm4code-2025-papers/24/CWEval-Outcome-driven-Evaluation-on-Functionality-and-Security-of-LLM-Code-Generatio)、[仓库](https://github.com/Co1lin/CWEval)。LLM4Code 2025 workshop；119 tasks/31 CWE/5 languages；C 越界任务已用 ASan | sanitizer 用于代码生成安全评测不是新意；应复用 functionality/security 分离与 unsafe exemplar 校准 |
+| REAL | [NeurIPS 2025 论文](https://proceedings.neurips.cc/paper_files/paper/2025/file/c676042ee324ba0bc60b8fcf2278a0cd-Paper-Conference.pdf)、[仓库](https://github.com/yaof20/ReaL)。程序分析 detector + 单测 hybrid reward，PPO 训练并报告 conjunction | “多验证器、功能+质量联合 RL、无需参考答案”不是新意；这是最重要遗漏基线 |
+| Ruff RLVR | [论文](https://arxiv.org/abs/2605.30478)。已有 pass-gated 单测+静态奖励、按行归一和 anti-shortcut；hidden test 上组合奖励未稳定胜过 unit-only | 级联门控本身不是新意；C/sanitizer/oracle 校准才是差异 |
+| Dai et al. | [ICSE 2026](https://conf.researchr.org/details/icse-2026/icse-2026-research-track/175/Rethinking-the-Evaluation-of-Secure-Code-Generation)、[论文](https://arxiv.org/abs/2503.15554)。SAFE@k 与 broken-fix 风险成立；60–92% 删除代码只来自特定人工审计子集 | 必须报告功能损失；不能泛化该百分比 |
+| Themis | [AAAI 2026 论文](https://ojs.aaai.org/index.php/AAAI/article/download/40741/44702)、[仓库](https://github.com/ysy-phoenix/Themis)。研究 RL 测试 oracle 的 false positive 与约束感知测试生成 | E0 必须先量化 oracle recall/误报，不能直接把 OJ case 当安全真值 |
+| Amazon SAST-GRPO | [Amazon Science 官方报告](https://cdn.amazon.science/e8/ee/d32747ba4913b203489b5d4bc3df/purpl3pwn3rs-secure-and-useful-models-are-reasonable.pdf)。以 CodeGuru/SAST outcome 训练 Qwen2.5-Coder-7B vulnerability refiner，并加入 utility/长度约束 | “安全分析器作为 GRPO reward”已有先例；任务偏 Python 修复，不是 pure-C 生成或 sanitizer reward |
+| MultiPL-E | [论文](https://arxiv.org/abs/2208.08227)、[仓库](https://github.com/nuprl/MultiPL-E)。确实未支持 C，原因是 Python first-order data type 缺少自然 C 对应；不能据此证明 pure-C benchmark 空白 | 只能借状态分类/pass@k；其 ML Restriction license 禁止直接作为训练数据 |
+| MISRA 官方 | [MISRA Compliance:2020](https://www.misra.org.uk/app/uploads/2021/06/MISRA-Compliance-2020.pdf) | 静态检查器 rule-clean 不等于完整 MISRA/CERT compliance，也不保证无缺陷 |
+| LLVM sanitizers | [ASan](https://clang.llvm.org/docs/AddressSanitizer.html)、[UBSan](https://clang.llvm.org/docs/UndefinedBehaviorSanitizer.html) | 是 coverage-conditioned dynamic evidence；ASan 官方典型约 2× slowdown，不是零成本或安全证明 |
 
-## 是否足够实验
+提案贡献应改写为：
 
-### 现在可以可信地做
+> SafeC 构建经 oracle calibration 的 pure-C 三维联合评测基准，并研究在固定测试与 fuzz 覆盖预算下，动态 sanitizer evidence 与静态规则信号的互补性。若后续 RL 实验纳入 learned-proxy baseline，再检验 coverage-aware sanitizer reward 是否带来额外收益。
 
-- 验证 C 代码能否编译、通过固定功能 case；
-- 验证同一功能 harness 在 ASan/UBSan 下是否报告 finding；
-- 检查模型代码的 strict compiler warnings；
-- 验证运行元数据、输入哈希和不可覆盖发布；
-- 用 5–10 个精心设计的任务验证新 schema、static adapter 和 security driver。
+### 检索可复核记录
 
-### 现在不能可信地做
+- 截止日：2026-08-12；范围：arXiv、OpenReview、ACL Anthology、AAAI、NeurIPS、ICSE/LLM4Code 官方页及作者官方仓库。
+- 核心检索组合：`AddressSanitizer|ASan|UBSan` × `reward|GRPO|RLVR|reinforcement learning` × `code generation|LLM|C`；相邻组合包括 secure code generation、repair、fuzzing、C-to-Rust。
+- 纳入：论文原文、会议页、作者官方仓库和 LLVM/MISRA 官方文档；排除：仅二手报道、无原文支持的 venue/数字主张。
+- “未核验到”表示上述定向检索未发现，不代表系统综述意义上的不存在证明。正式投稿前应保存完整查询、命中与排除表。
 
-- 宣称算法题 C 代码的真实安全率；
-- 估计静态合规与动态安全的转移率；
-- 计算 pass@k、func-sec@k、SAFE@k 或 J@k；
-- 比较模型规模、prompt、奖励组合；
-- 把现有质量函数直接作为在线 RL reward；
-- 得出 sanitizer 是“真值”或静态分析可替代 sanitizer 的结论。
+## 当前代码能力：人工检查索引
 
-## 推荐决策
+| 能力 | 已有实现 | 人工检查入口 | 当前边界 |
+|---|---|---|---|
+| JSONL 加载与行号错误 | `src/utils.py:29` `load_tasks` | `tests/test_task_schema.py` | 现有 contract 仍是四段自由文本 |
+| 任务 schema/安全 ID/重复 ID | `src/task_schema.py:80`、`:90` | `tests/test_task_schema.py:34` | 无 difficulty/source/split/license/oracle 字段 |
+| 单样本 API 生成 | `src/generate.py:33` `generate_one` | `configs/qwen25coder7b.yaml:15`；检查 `choices[0]` | 配置有 `n`，但只保存第一 choice，不能 pass@k |
+| C harness | `src/compile_c.py:30` `build_harness` | `tests/test_quality_c.py:532` | 单函数、每 case 单行标量输出；功能与安全 driver 未分离 |
+| 输出/运行分类 | `src/run_tests.py:33`、`:65` | `tests/test_run_tests.py:25`、`:87` | 只跑一个聚合 binary，无 fuzz/coverage |
+| bounded process | `src/quality_c.py:135`、`:161`、`:173`、`:209`、`:235` | `tests/test_quality_c.py:123`、`:269`、`:322` | 有 rlimit、最小环境、进程组清理；没有 filesystem/network isolation |
+| strict warning | `src/quality_c.py:301`、`:353`、`:486` | `tests/test_quality_c.py:50`、`:382`、`:532` | compiler warning，不等于 CERT/MISRA rule compliance |
+| sanitizer probe/执行 | `src/quality_c.py:400`、`:437` | `tests/test_quality_c.py:123`、`:640` | ASan/UBSan 只覆盖实际执行路径；本地配置 `detect_leaks=0` |
+| source 快照/完整性 | `src/quality_c.py:486`，重点 `:508-567` | `tests/test_quality_c.py:578`、`:607` | 当前 artifact 仍以 task 单样本为单位 |
+| 运行 metadata | `src/run_context.py:79`、`:133` | `tests/test_run_context.py:25` | 未记录远程 vLLM service command/capability digest |
+| 指标聚合 | `src/evaluate.py:511` `summarize_rows` | `tests/test_evaluate.py:1445` | 只有 @1 比例，无 pass@k/J@k/CI |
+| 不可变 aggregate | `src/evaluate.py:981` `_publish_aggregate`；`:424` snapshot；`:881` no-replace | `tests/test_evaluate.py:170` | 可复用发布思想，但尚无 Candidate/ExecutionEvidence schema |
+| canonical 保护/质量入口 | `run_all.sh:26` `run_pipeline`、`:68` canonical guard | `tests/test_run_all.py:12` | 适合冻结 baseline，不是 E0/E1 orchestrator |
 
-**Proceed，但缩窄为 C-AlgoSafeBench E0/E1。**
+人工检查建议顺序：先看 `task_schema.py → generate.py → compile_c.py/run_tests.py → quality_c.py → evaluate.py/run_context.py → 对应 tests`。不要从 1500 行的聚合测试开始通读。
 
-先实现一个 10 题 pilot，每题至少包含 functional cases、独立 security cases、固定预算 fuzz driver、static profile 和 unsafe mutants。退出条件通过后扩到 100 题并跑多模型 E1。RL 训练必须等待以下条件成立：
+## 本机与远程环境事实
 
-- unsafe mutant recall 达到预注册门槛；
-- functional 与 security oracle 在人工审计样本上无明显误判；
-- pilot 中 sanitizer/static 两个标签都有足够方差；
-- 单样本评估吞吐与成本满足训练预算；
-- reward JSON schema 稳定且能重放；
-- 训练执行迁移到具备 filesystem/network isolation 的 sandbox。
+### 当前拓扑
 
-对应实施计划见 [`docs/superpowers/plans/2026-08-12-c-algosafe-e0-e1.md`](superpowers/plans/2026-08-12-c-algosafe-e0-e1.md)。
+```text
+本机 /Users/simon/CodingAgent
+  ├─ task/config/prompt、生成调度、artifact、统计
+  └─ HTTP/Tailscale ──→ 远程 REMOTE_VLLM_HOST:8000 vLLM
+
+远程 Ubuntu 24.04
+  └─ Qwen2.5-Coder-7B-Instruct 4-bit vLLM（当前无仓库/评测 worker/训练环境）
+```
+
+### 远程只读审计
+
+- CPU/RAM/盘：i9-9900X 10C20T、62 GiB、根盘可用 341 GiB。
+- GPU：RTX 2080 Ti 11 GiB，compute capability 7.5，无 BF16；driver 580.173.02；未安装 `nvcc`。
+- 当前服务：vLLM 0.26.0、Qwen2.5-Coder-7B-Instruct、bitsandbytes 4-bit、FP16、8192 context；健康检查 HTTP 200；占用约 10.6 GiB 显存。
+- Python：`llm` env 有 torch 2.5.1+cu121、transformers 5.14.1、peft、accelerate；无 TRL/DeepSpeed/OpenRLHF/veRL/rLLM。`vllm` env 应保持服务专用。
+- 编译：GCC 13.3，ASan/UBSan 可用；无 clang/clang-tidy/cppcheck/cmake/ninja。
+- 隔离：有 bubblewrap、cgroup v2、prlimit/timeout，但能力未实际验证；无 Docker/Podman/Apptainer。
+- 网络：SSH 与 8000 可达；本机代理需要显式 `NO_PROXY=REMOTE_VLLM_HOST`。vLLM 绑定 `localhost` 且无鉴权，UFW 配置不能假设提供保护。
+
+### 能力判断
+
+- 当前可继续承担 7B 量化推理；训练不能与该服务并行。
+- 停服并建立独立环境后，1.5B QLoRA/SFT 可行；1.5B 小 group/短序列 GRPO 仅适合 feasibility；3B 正式 GRPO 不应承诺在 11 GiB 单卡上完成。
+- 补仓库/worker、GCC 工具和隔离后，远程 CPU 适合作为 Linux functional + ASan/UBSan evaluator。
+- 主论文结果应以远程 Linux evaluator 为权威；本机 smoke 不进入主表。
+
+## 开源框架取舍与目标架构
+
+### 取舍
+
+- **CWEval：reuse** functionality/security 分离、unsafe exemplar、func-sec@k。
+- **LiveCodeBench：reuse concepts** release pin、时间窗口、completion/evaluation 分离、resume。
+- **MultiPL-E：reuse concepts only** 状态分类与 pass@k；许可证限制训练用途。
+- **SandboxFusion：adapt protocol** 借 `/run_code` 风格阶段化 HTTP；其 runtime 不含严格 C/SafeC oracle，不能直接采用。
+- **TRL：future first RL adapter**，最小集成；E0/E1 不依赖它。
+- **veRL/OpenRLHF：adapt later**，仅在多 GPU/高吞吐需要时。
+- **rLLM/Prime Verifiers：adapt for agentic future**，单轮 E0/E1 不引入 trajectory abstraction。
+- **E2B：optional backend**，不能成为唯一复现路径。
+
+执行 Task 1 时应把上述拟复用项目的官方仓库、LICENSE、审计时 revision 和“只借概念/导入依赖/复制代码/导入数据”边界冻结进 architecture decision；当前文档的 URL 是审计入口，不是依赖锁文件。
+
+### 推荐架构
+
+```text
+本机控制面
+  Task Registry + RunManifest + SQLite JobLedger
+     ├─ GenerationAdapter → remote vLLM/API → immutable Candidate
+     └─ RemoteEvaluatorClient ───────────────────────────────┐
+                                                            ▼
+远程 Linux 权威执行面                                  Evaluator API
+  /v1/capabilities                                   /v1/evaluate[/batch]
+  extract → compile → functional → security → ASan/UBSan → fuzz → static
+                         │
+                         └─ immutable ExecutionEvidence
+                                                            │
+本机分析面                                                  ▼
+  ExecutionEvidence → SignalVector → metrics/CI/J@k → reports
+                                  └─ RewardPolicy(versioned) → thin TRL/veRL adapter
+```
+
+核心协议必须独立于 RL 框架：
+
+- `TaskSpec`：任务、contract、functional/security/fuzz/static/coverage specs、资源、CWE、split、license、digest。
+- `Candidate`：逐 sample 保存模型 revision、prompt/sampling、raw response、source digest。
+- `ExecutionEvidence`：逐阶段原始事实、工具链/capability digest、coverage summary、资源、artifact refs、`candidate|oracle|infrastructure` failure class。
+- `SignalVector`：每阶段使用 `pass/fail/skipped/unavailable/oracle_error/infrastructure_error` 状态，并另存 coverage；不直接等同 reward。
+- `RewardPolicy`：版本化门控与权重，把 SignalVector 映射成 scalar；训练 adapter 只转换数据形状。
+
+`infrastructure_failure` 必须 retry/drop，不能作为 reward 0。E0/E1 使用 SQLite ledger + bounded remote workers 即可，不引入 Ray/Kafka。
+
+## 最终决策
+
+**Proceed，但先做本机控制面 + 远程 Linux evaluator + 10 题 E0。**
+
+RL 前置门：oracle mutant recall/误报、信号方差、吞吐、远程隔离、可重放 schema 全部通过；然后用 TRL 做 1.5B 同步小规模 feasibility。若 3B 或正式 GRPO，需要迁移到至少 24 GiB GPU 或重新缩减设计。
+
+唯一执行计划：[`docs/superpowers/plans/2026-08-12-c-algosafe-e0-e1.md`](superpowers/plans/2026-08-12-c-algosafe-e0-e1.md)。
