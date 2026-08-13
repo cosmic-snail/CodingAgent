@@ -5,10 +5,11 @@
 > 适用对象：接手本项目的 agent / 开发者
 > 原始计划：[`plan/llm_coding_experiment_plan_v0.md`](plan/llm_coding_experiment_plan_v0.md)
 > 当前权威路线：[`plan/llm_coding_experiment_plan_v1.md`](plan/llm_coding_experiment_plan_v1.md)
-> 当前状态：**Phase 0.5 / Baseline v0.1.1 已完成；下一实施阶段改为可迁移公共实验内核，随后 SafeC E0，工业控制 v0.2 保留为同一内核上的后续 DomainProfile。**
+> 当前状态：**Phase 0.5 / Baseline v0.1.1 与可迁移公共实验内核（含 `general_c/v1` 冻结兼容验收）已完成；下一实施阶段为 SafeC E0，工业控制 v0.2 保留为同一内核上的后续 DomainProfile。**
 > 已批准架构：[`docs/superpowers/specs/2026-08-12-portable-experiment-kernel-design.md`](docs/superpowers/specs/2026-08-12-portable-experiment-kernel-design.md)
 > 当前实施计划：[`docs/superpowers/plans/2026-08-12-portable-experiment-kernel.md`](docs/superpowers/plans/2026-08-12-portable-experiment-kernel.md)
 > SafeC 后继计划：[`docs/superpowers/plans/2026-08-12-c-algosafe-e0-e1.md`](docs/superpowers/plans/2026-08-12-c-algosafe-e0-e1.md)
+> 公共内核验收：[`docs/experiment-kernel-acceptance.md`](docs/experiment-kernel-acceptance.md)
 
 ---
 
@@ -136,11 +137,10 @@ PYTHON_BIN=/Users/simon/miniforge3/bin/python ./run_all.sh --quality --run-id <n
 
 ### 当前接手顺序
 
-1. 先执行可迁移公共实验内核计划：`ExperimentSpec → DomainProfile → Generation/Evaluation/Training Target → Evidence/Signal → RunManifest`。
-2. 用 `general_c/v1` 兼容适配验证冻结 Baseline 语义；远程地址、SSH 用户、目录和云实例只进入 deployment inventory。
-3. 运行 Target 迁移验收：只替换 inventory，ExperimentSpec、TaskSpec、Candidate 与指标逻辑保持不变。
-4. 公共内核完成后执行 SafeC E0；SafeC 只新增 profile、任务与 oracle，不复制生成、远程执行、训练或发布逻辑。
-5. 工业控制 v0.2 仍按下列顺序实施，作为 `industrial_control_c/v1` profile 接入公共内核。
+1. 公共内核已完成：`ExperimentSpec → DomainProfile → Generation/Evaluation/Training Target → Evidence/Signal → RunManifest`；`general_c/v1` 已通过冻结 baseline 兼容验收，详见 [`docs/experiment-kernel-acceptance.md`](docs/experiment-kernel-acceptance.md)。
+2. Target 迁移验收已完成：只替换 inventory，ExperimentSpec、TaskSpec、Candidate 与指标逻辑保持不变。
+3. 现在执行 SafeC E0 Task 1；SafeC 只新增 profile、任务与 oracle，不复制生成、远程执行、训练或发布逻辑，并继续遵守远程活动审批门。
+4. 工业控制 v0.2 仍按下列顺序实施，作为 `industrial_control_c/v1` profile 接入公共内核。
 
 ### 工业控制 v0.2 预留路线
 
