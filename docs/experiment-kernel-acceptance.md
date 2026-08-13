@@ -31,13 +31,15 @@ evaluator, or contacting a trainer.
 | c012_is_prime | `7879e4137467913d420fd0582c567236fde5427faa0e066c59dd5264a6a81462` |
 
 The compatibility source is deliberately not layout-discovered: it must resolve
-to the fixture's configured canonical checkout and its exact historical git
-commit. `GENERAL_C_BASELINE_ROOT` is only an explicit spelling of that same
-path; any other root is rejected. The test rejects symlinked or out-of-root
-sources, verifies each pinned digest, and snapshots every source file's device,
-inode, size, and digest before and after each test. This proves the test itself
-performed no evidence write even though the historical working copy's files are
-owner-writable.
+to the fixture's configured canonical checkout. `GENERAL_C_BASELINE_ROOT` is
+only an explicit spelling of that same path; any other root is rejected. The
+fixture is read through the pinned Git object
+`d8a3b273498c6021ba9fa037881124af61d9f469`, not from a mutable working-tree
+file; the checkout need only contain that exact commit, and may advance later.
+Ignored baseline artifacts are optional consistency evidence only: all paths
+are rejected if any component is a symlink, every digest is checked, and their
+device/inode/size/digest are snapshotted before and after each test. No
+owner-read-only filesystem claim is made.
 
 The pinned result-file hashes are:
 
