@@ -107,7 +107,8 @@ class ExperimentOrchestrator:
                 raise TransitionError("sealed job was not claimable")
             try:
                 result = action()
-            except (CapabilityError, OracleError):
+            except (CapabilityError, OracleError, SchemaError):
+                self.ledger.fail(claim.attempt_id)
                 raise
             except (InfrastructureError, TimeoutError, OSError, RuntimeError):
                 self.ledger.mark_incomplete(claim.attempt_id)
@@ -154,7 +155,7 @@ class ExperimentOrchestrator:
         sealed = {role: canonical_digest(_binding_identity(binding)) for role, binding in
                   (("generation", bindings.generation), ("evaluation", bindings.evaluation), ("training", bindings.training)) if binding is not None}
         sealed_data = {"spec": canonical_digest(spec.to_dict()), "task": canonical_digest(task.to_dict()),
-                       "plan": canonical_digest(generation_plan), "targets": sealed}
+                       "plan": canonical_digest(generation_plan), "oracles": canonical_digest(oracle_bundle), "targets": sealed}
         self._put_json(sealed_data)
         attempts: list[dict[str, Any]] = []
         candidates, evidences, signals = [], [], []
@@ -177,7 +178,7 @@ class ExperimentOrchestrator:
                 if any(stage.status is StageStatus.INFRASTRUCTURE_ERROR for stage in evidence.stages):
                     raise InfrastructureError("evaluation infrastructure error")
                 return evidence
-            evidence = self._run_job(run_id, "evaluate", {"candidate": candidate.candidate_id, "sealed": sealed_data}, evaluate,
+            evidence = self._run_job(run_id, "evaluate", {"candidate": candidate.candidate_id, "oracle": sealed_data["oracles"], "sealed": sealed_data}, evaluate,
                 lambda data: __import__("experiment_kernel.contracts", fromlist=["ExecutionEvidence"]).ExecutionEvidence.from_dict(data), retries, attempts)
             if evidence is None:
                 return self._incomplete(run_id, attempts, sealed_data)
@@ -191,7 +192,7 @@ class ExperimentOrchestrator:
                 raise SchemaError("enabled training requires trainer and reward_policy")
             self._verify_bindings(spec, sealed)
             request = TrainingRequest(1, spec.training_plan, tuple(reward_policy.score(vector) for vector in signals))
-            training_result = self._run_job(run_id, "train", request.to_dict(),
+            training_result = self._run_job(run_id, "train", {"sealed": sealed_data, "request": request.to_dict(), "signals": canonical_digest([v.to_dict() for v in signals])},
                 lambda: submit_training(spec, self.target_registry, trainer, request),
                 lambda data: __import__("experiment_kernel.training", fromlist=["TrainingResult"]).TrainingResult.from_dict(data, request), retries, attempts)
             if training_result is None:
@@ -219,7 +220,7 @@ class ExperimentOrchestrator:
                     if any(s.status is StageStatus.INFRASTRUCTURE_ERROR for s in result.stages): raise InfrastructureError("held-out infrastructure error")
                     if any(s.status is StageStatus.ORACLE_ERROR for s in result.stages): raise OracleError("held-out oracle error")
                     return result
-                evidence = self._run_job(run_id, "heldout_evaluate", {"checkpoint": training_result.checkpoint.digest, "candidate": held.candidate_id}, held_evaluate,
+                evidence = self._run_job(run_id, "heldout_evaluate", {"sealed": sealed_data, "oracle": sealed_data["oracles"], "checkpoint": training_result.checkpoint.digest, "candidate": held.candidate_id}, held_evaluate,
                     lambda data: __import__("experiment_kernel.contracts", fromlist=["ExecutionEvidence"]).ExecutionEvidence.from_dict(data), retries, attempts)
                 if evidence is None: return self._incomplete(run_id, attempts, sealed_data)
                 held_out_evidence.append(evidence)
@@ -255,5 +256,4 @@ class ExperimentOrchestrator:
     def _incomplete(self, run_id: str, attempts: list[dict[str, Any]], sealed: Mapping[str, Any]) -> OrchestrationResult:
         manifest = {"sealed": sealed, "attempts": attempts, "artifact_digests": [], "training": None}
         result = OrchestrationResult(run_id, self._phase or LifecyclePhase.EVALUATE, "incomplete", manifest)
-        self._results[run_id] = result
         return result

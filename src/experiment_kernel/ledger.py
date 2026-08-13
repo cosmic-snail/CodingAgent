@@ -120,6 +120,10 @@ class JobLedger:
         connection = self._connect()
         try:
             connection.execute("BEGIN IMMEDIATE")
+            # A crashed worker's named lease is reclaimed transactionally;
+            # callers never need to fall back to an unrelated global claim.
+            connection.execute("UPDATE attempts SET state='incomplete' WHERE job_id=? AND state='running' AND lease_expires_at<=?", (job_id, now))
+            connection.execute("UPDATE jobs SET state='pending',current_attempt_id=NULL WHERE job_id=? AND state='running' AND current_attempt_id IN (SELECT attempt_id FROM attempts WHERE state='incomplete')", (job_id,))
             row = connection.execute("SELECT run_id, stage, logical_input_digest FROM jobs WHERE job_id=? AND state='pending'", (job_id,)).fetchone()
             if row is None: connection.commit(); return None
             number = connection.execute("SELECT COALESCE(MAX(attempt_number),0)+1 FROM attempts WHERE job_id=?", (job_id,)).fetchone()[0]
