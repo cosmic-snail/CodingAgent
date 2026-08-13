@@ -42,7 +42,7 @@ FROZEN_CODE_DIGESTS = {
 }
 
 EVIDENCE_FIXTURE = REPO / "tests/fixtures/general_c_baseline_v0_1.json"
-PINNED_EVIDENCE_COMMIT = "d8a3b273498c6021ba9fa037881124af61d9f469"
+PINNED_EVIDENCE_COMMIT = "d8006fb5adc570089864b8f97519d529259b086f"
 
 
 def load_frozen_evidence() -> dict:
@@ -51,7 +51,7 @@ def load_frozen_evidence() -> dict:
         ["git", "-C", str(root), "show", f"{PINNED_EVIDENCE_COMMIT}:{EVIDENCE_FIXTURE.relative_to(REPO)}"],
         check=True, capture_output=True, text=True,
     ).stdout)
-    if set(fixture) != {"canonical_root", "source_commit", "code_c", "result_files"}:
+    if set(fixture) != {"canonical_root", "code_c", "result_files"}:
         raise ValueError("frozen evidence fixture has an invalid schema")
     return fixture
 
@@ -160,6 +160,15 @@ def evidence(candidate: str, stages: tuple[StageResult, ...]) -> ExecutionEviden
     return ExecutionEvidence(1, "sha256:" + candidate * 64, stages)
 
 
+def parse_frozen_results(summary_bytes: bytes, csv_bytes: bytes) -> tuple[dict, list[dict[str, str]]]:
+    summary = json.loads(summary_bytes)
+    rows = list(csv.DictReader(csv_bytes.decode().splitlines()))
+    required = {"total_tasks", "test_cases", "Compile@1", "Functional@1", "TestPassRate"}
+    if not isinstance(summary, dict) or set(summary) < required or not all(row.get("id") for row in rows):
+        raise ValueError("malformed frozen result evidence")
+    return summary, rows
+
+
 class GeneralCCompatibilityTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -173,8 +182,10 @@ class GeneralCCompatibilityTests(unittest.TestCase):
 
     def test_frozen_task_and_result_evidence_have_documented_counts(self):
         tasks = [json.loads(line) for line in (REPO / "data/general_c/tasks.jsonl").read_text().splitlines()]
-        result_rows = list(csv.DictReader(read_evidence_bytes(self.baseline, "results/results.csv").decode().splitlines()))
-        summary = json.loads(read_evidence_bytes(self.baseline, "results/summary.json"))
+        summary, result_rows = parse_frozen_results(
+            read_evidence_bytes(self.baseline, "results/summary.json"),
+            read_evidence_bytes(self.baseline, "results/results.csv"),
+        )
 
         self.assertEqual(len(tasks), 12)
         self.assertEqual(sum(len(task["tests"]) for task in tasks), 73)
@@ -269,6 +280,10 @@ class GeneralCCompatibilityTests(unittest.TestCase):
             (root / "generated/task").symlink_to(root / "target", target_is_directory=True)
             with self.assertRaisesRegex(ValueError, "symlink component"):
                 _regular_file(root, "generated/task/code.c")
+
+    def test_malformed_hash_verified_result_payload_is_rejected_by_parser(self):
+        with self.assertRaisesRegex(ValueError, "malformed"):
+            parse_frozen_results(b'{"total_tasks": 12}', b"id\n")
 
 
 if __name__ == "__main__":

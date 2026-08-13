@@ -34,7 +34,7 @@ The compatibility source is deliberately not layout-discovered: it must resolve
 to the fixture's configured canonical checkout. `GENERAL_C_BASELINE_ROOT` is
 only an explicit spelling of that same path; any other root is rejected. The
 fixture is read through the pinned Git object
-`d8a3b273498c6021ba9fa037881124af61d9f469`, not from a mutable working-tree
+`d8006fb5adc570089864b8f97519d529259b086f`, not from a mutable working-tree
 file; the checkout need only contain that exact commit, and may advance later.
 Ignored baseline artifacts are optional consistency evidence only: all paths
 are rejected if any component is a symlink, every digest is checked, and their
