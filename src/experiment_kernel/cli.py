@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import sys
 from typing import Any, Callable, Optional, Sequence, TextIO
+from urllib.parse import urlparse
 
 from .contracts import CapabilityError, SchemaError
 from .spec import ExperimentSpec, load_experiment_spec
@@ -60,6 +61,23 @@ def _unregistered_runtime(spec: Optional[ExperimentSpec], registry: TargetRegist
     )
 
 
+def _authorize_bindings(registry: TargetRegistry, bindings: Sequence[Any]) -> None:
+    """Require explicit approval for remote bindings after standard preflight."""
+    for binding in bindings:
+        target = registry.resolve(binding.target_id)
+        mode = getattr(target, "execution_mode", "remote")
+        hostname = urlparse(binding.endpoint).hostname
+        local = hostname in {"localhost", "127.0.0.1", "::1"}
+        if mode == "fake_local":
+            if not local:
+                raise CapabilityError("fake_local target must use a loopback endpoint")
+            continue
+        if mode != "remote" or not getattr(target, "approval_token_env", None):
+            raise CapabilityError("remote target requires an approval_token_env reference")
+        if not getattr(target, "receipt_declared", False) or binding.receipt.bundle_digest != binding.bundle.digest:
+            raise CapabilityError("remote target requires a declared matching deployment receipt")
+
+
 def main(argv: Optional[Sequence[str]] = None, *, runtime_factory: Optional[RuntimeFactory] = None,
          stdout: Optional[TextIO] = None, stderr: Optional[TextIO] = None) -> int:
     """Run the CLI, returning a process-style exit status without remote effects."""
@@ -82,8 +100,12 @@ def main(argv: Optional[Sequence[str]] = None, *, runtime_factory: Optional[Runt
         if args.command == "run":
             spec = load_experiment_spec(args.spec)
             _logical_bindings(spec, registry)
+            prepared = registry.preflight(spec)
+            _authorize_bindings(registry, tuple(binding for binding in
+                (prepared.generation, prepared.evaluation, prepared.training) if binding is not None))
             run_id = factory(spec, registry, args).run()
         else:
+            _authorize_bindings(registry, registry.preflight_all())
             run_id = factory(None, registry, args).resume(args.run_id)
         if not isinstance(run_id, str) or not run_id:
             raise SchemaError("reviewed runtime returned an invalid run_id")

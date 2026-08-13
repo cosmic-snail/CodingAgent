@@ -26,8 +26,10 @@ The stock `run` and `resume` commands are intentionally fail-closed. This
 initial release does not construct an HTTP target or contact an endpoint. A
 host application may provide a reviewed fake/local runtime through the CLI's
 runtime-factory seam (used by the tests). A real deployment must first add a
-reviewed adapter and require both a matching deployment receipt and an
-approval-token reference; neither is inferred from an inventory.
+reviewed adapter and require both an explicitly declared matching deployment
+receipt digest and an approval-token environment-variable reference; neither
+is inferred from a credential value. The only exception is an inventory entry
+marked `execution_mode: fake_local` with a loopback endpoint.
 
 ## Moving an experiment
 

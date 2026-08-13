@@ -131,6 +131,9 @@ class _InventoryTarget:
     bundle: DeploymentBundle
     receipt: DeploymentReceipt
     credential_env: Optional[str] = None
+    approval_token_env: Optional[str] = None
+    execution_mode: str = "remote"
+    receipt_declared: bool = False
 
     def capabilities(self) -> CapabilityManifest:
         return self._capabilities
@@ -182,7 +185,7 @@ def _manifest(data: Any) -> CapabilityManifest:
 
 def _target(data: Any) -> _InventoryTarget:
     required = {"target_id", "kind", "endpoint", "options", "capabilities", "health", "deployment"}
-    allowed = required | {"credential_env"}
+    allowed = required | {"credential_env", "approval_token_env", "execution_mode"}
     if not isinstance(data, Mapping) or set(data) - allowed or required - set(data):
         raise SchemaError("target has invalid fields")
     target_id, kind = _id(data["target_id"], "target_id"), data["kind"]
@@ -200,13 +203,19 @@ def _target(data: Any) -> _InventoryTarget:
     credential_env = data.get("credential_env")
     if credential_env is not None and (not isinstance(credential_env, str) or not _ENV_RE.fullmatch(credential_env)):
         raise SchemaError("credential_env must be an environment-variable reference")
+    approval_token_env = data.get("approval_token_env")
+    if approval_token_env is not None and (not isinstance(approval_token_env, str) or not _ENV_RE.fullmatch(approval_token_env)):
+        raise SchemaError("approval_token_env must be an environment-variable reference")
+    execution_mode = data.get("execution_mode", "remote")
+    if execution_mode not in {"remote", "fake_local"}:
+        raise SchemaError("execution_mode must be remote or fake_local")
     health = _strict(data["health"], ("healthy", "protocol", "protocol_version"), "health")
     deployment = data["deployment"]
     if not isinstance(deployment, Mapping) or set(deployment) - {"bundle_digest", "receipt_bundle_digest"} or "bundle_digest" not in deployment:
         raise SchemaError("deployment has invalid fields")
     bundle = DeploymentBundle(deployment["bundle_digest"])
     receipt = DeploymentReceipt(deployment.get("receipt_bundle_digest", bundle.digest))
-    return _InventoryTarget(target_id, kind, endpoint, options, _manifest(data["capabilities"]), HealthReport(**health), bundle, receipt, credential_env)
+    return _InventoryTarget(target_id, kind, endpoint, options, _manifest(data["capabilities"]), HealthReport(**health), bundle, receipt, credential_env, approval_token_env, execution_mode, "receipt_bundle_digest" in deployment)
 
 
 class TargetRegistry:
@@ -253,6 +262,7 @@ class TargetRegistry:
                     raise SchemaError("credential_env must be an environment-variable reference")
                 untrusted = dict(target)
                 untrusted.pop("credential_env", None)
+                untrusted.pop("approval_token_env", None)
                 if _contains_raw_secret(untrusted):
                     raise SchemaError("target inventory contains a raw secret; use credential_env")
         return cls(tuple(_target(item) for item in data["targets"]), requirements)
@@ -268,6 +278,10 @@ class TargetRegistry:
             raise SchemaError("preflight requires an ExperimentSpec")
         bindings = {role: self._bind(role, getattr(spec.targets, role)) for role in _ROLES if getattr(spec.targets, role) is not None}
         return TargetBindings(bindings["generation"], bindings["evaluation"], bindings.get("training"))
+
+    def preflight_all(self) -> Tuple[TargetBinding, ...]:
+        """Validate every configured target before a spec-less resume."""
+        return tuple(self._bind(target.target_kind, target_id) for target_id, target in self._targets.items())
 
     def _bind(self, role: str, target_id: str) -> TargetBinding:
         target = self.resolve(target_id)
