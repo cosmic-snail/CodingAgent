@@ -17,17 +17,12 @@ import requests
 
 from utils import REPO, load_config, load_tasks, tasks_file_from
 from extract_code import extract_c_code
+from experiment_kernel.generation import build_messages as _build_messages
 
 
 def build_messages(system_prompt: str, task: dict) -> list[dict]:
-    user_prompt = (
-        f"Task description:\n{task['description']}\n\n"
-        f"Function signature to implement:\n{task['signature']}\n"
-    )
-    return [
-        {"role": "system", "content": system_prompt},
-        {"role": "user", "content": user_prompt},
-    ]
+    """Backward-compatible CLI facade for the pure kernel helper."""
+    return _build_messages(system_prompt, task)
 
 
 def generate_one(cfg: dict, task: dict, system_prompt: str) -> dict:

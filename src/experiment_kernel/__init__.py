@@ -5,9 +5,12 @@ from .contracts import (
     InfrastructureError, NamedSignal, OracleError, RunManifest, SchemaError,
     MetricPolicy, MetricSpec, OracleSpec, SignalVector, StageResult, StageSpec, StageStatus, TaskSpec,
 )
+from .generation import build_generation_request, generate_candidates
+from .evaluation import build_evaluation_request, evaluate_candidate
 
 __all__ = [
     "canonical_bytes", "canonical_digest", "canonical_json", "sha256_digest", "SchemaError", "CapabilityError", "OracleError",
     "InfrastructureError", "StageStatus", "TaskSpec", "OracleSpec", "StageSpec", "MetricSpec", "MetricPolicy", "Candidate", "StageResult",
     "ExecutionEvidence", "NamedSignal", "SignalVector", "CheckpointArtifact", "RunManifest",
+    "build_generation_request", "generate_candidates", "build_evaluation_request", "evaluate_candidate",
 ]
