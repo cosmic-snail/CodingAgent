@@ -138,5 +138,31 @@ class OrchestratorTests(unittest.TestCase):
         self.assertIsNotNone(result.manifest["training"])
         self.assertEqual(result.manifest["checkpoint_evaluation"]["split"], "held_out")
 
+    def test_fresh_orchestrator_rehydrates_published_run_without_duplicate_jobs(self):
+        directory, generated, evaluated, first, publisher = setup()
+        self.addCleanup(directory.cleanup)
+        args = (make_spec(), {"id": "task", "description": "x", "signature": "int f(void);"}, {"model": "fake", "system_prompt": "C", "sampling": {}}, (1,), {"limits": {}})
+        first.run(*args, run_id="durable")
+        # A new process-equivalent coordinator uses the same durable services.
+        second = ExperimentOrchestrator(first.profile_registry, first.target_registry, None, first.artifact_store, first.ledger, first.clock, publisher)
+        second.run(*args, run_id="durable")
+        self.assertEqual(generated.calls.count("generate"), 1)
+        self.assertEqual(evaluated.calls.count("evaluate"), 1)
+        self.assertEqual(len(publisher.published), 1)
+
+    def test_publisher_failure_leaves_ledger_unpublished_for_later_retry(self):
+        directory, generated, evaluated, orchestrator, publisher = setup()
+        self.addCleanup(directory.cleanup)
+        def fail_once(run_id, manifest):
+            publisher.publish = Publisher.publish.__get__(publisher, Publisher)
+            return False
+        publisher.publish = fail_once
+        args = (make_spec(), {"id": "task", "description": "x", "signature": "int f(void);"}, {"model": "fake", "system_prompt": "C", "sampling": {}}, (1,), {"limits": {}})
+        with self.assertRaises(RuntimeError): orchestrator.run(*args, run_id="publish-retry")
+        self.assertEqual(publisher.published, [])
+        fresh = ExperimentOrchestrator(orchestrator.profile_registry, orchestrator.target_registry, None, orchestrator.artifact_store, orchestrator.ledger, orchestrator.clock, publisher)
+        fresh.run(*args, run_id="publish-retry")
+        self.assertEqual(len(publisher.published), 1)
+
 
 if __name__ == "__main__": unittest.main()
