@@ -9,6 +9,7 @@ import csv
 import hashlib
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -68,7 +69,35 @@ def _regular_file(root: Path, relative: str) -> Path:
 
 
 def _sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    root = Path("/Users/simon/CodingAgent")
+    return hashlib.sha256(read_evidence_bytes(root, str(path.relative_to(root)))).hexdigest()
+
+
+def read_evidence_bytes(root: Path, relative: str) -> bytes:
+    """Fail closed unless POSIX descriptor-relative no-follow traversal exists."""
+    if not isinstance(getattr(os, "O_DIRECTORY", None), int) or not isinstance(getattr(os, "O_NOFOLLOW", None), int) or os.open not in os.supports_dir_fd:
+        raise ValueError("evidence reader requires POSIX descriptor-relative support")
+    parts = Path(relative).parts
+    if not parts or any(part in {"", ".", ".."} for part in parts):
+        raise ValueError("unsafe evidence path")
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for part in parts[:-1]:
+            next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+        file_fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
+        try:
+            if not stat.S_ISREG(os.fstat(file_fd).st_mode):
+                raise ValueError("evidence target is not a regular file")
+            chunks = []
+            while chunk := os.read(file_fd, 1024 * 1024):
+                chunks.append(chunk)
+            return b"".join(chunks)
+        finally:
+            os.close(file_fd)
+    finally:
+        os.close(fd)
 
 
 def validate_baseline_root(root: Path, fixture: dict) -> Path:
@@ -144,9 +173,8 @@ class GeneralCCompatibilityTests(unittest.TestCase):
 
     def test_frozen_task_and_result_evidence_have_documented_counts(self):
         tasks = [json.loads(line) for line in (REPO / "data/general_c/tasks.jsonl").read_text().splitlines()]
-        result_rows = [{"id": task_id} for task_id in FROZEN_CODE_DIGESTS]
-        summary = {"total_tasks": 12, "test_cases": {"passed": 73, "total": 73},
-                   "Compile@1": 1.0, "Functional@1": 1.0, "TestPassRate": 1.0}
+        result_rows = list(csv.DictReader(read_evidence_bytes(self.baseline, "results/results.csv").decode().splitlines()))
+        summary = json.loads(read_evidence_bytes(self.baseline, "results/summary.json"))
 
         self.assertEqual(len(tasks), 12)
         self.assertEqual(sum(len(task["tests"]) for task in tasks), 73)
