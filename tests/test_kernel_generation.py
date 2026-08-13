@@ -33,8 +33,9 @@ class FakeGenerationTarget:
 class KernelGenerationTests(unittest.TestCase):
     def test_request_has_exact_device_neutral_fields(self):
         request = build_generation_request(task(), plan(), seed=20260812)
-        self.assertEqual(set(request), {"task", "messages", "model", "sampling", "seed", "checkpoint_digest"})
+        self.assertEqual(set(request), {"task", "messages", "model", "sampling", "seed", "checkpoint_digest", "task_release", "split"})
         self.assertIsNone(request["checkpoint_digest"])
+        self.assertIsNone(request["task_release"]); self.assertIsNone(request["split"])
         self.assertEqual(request["seed"], 20260812)
         self.assertNotIn("endpoint", request)
         self.assertNotIn("host", repr(request))

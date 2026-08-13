@@ -161,10 +161,11 @@ class ExperimentOrchestrator:
                 raise SchemaError("training requires explicit held-out task and oracle bundle")
             if canonical_digest(held_out_task.to_dict()) == canonical_digest(task.to_dict()) or canonical_digest(held_out_oracle_bundle) == canonical_digest(oracle_bundle):
                 raise SchemaError("held-out task and oracle bundle must be distinct")
-        sealed_data = {"spec": canonical_digest(spec.to_dict()), "task": canonical_digest(task.to_dict()),
+        sealed_data = {"spec": canonical_digest(spec.to_dict()), "task": canonical_digest(task.to_dict()), "seeds": list(seeds),
                        "plan": canonical_digest(generation_plan), "oracles": canonical_digest(oracle_bundle), "targets": sealed,
                        "retries": retries, "held_out_task": None if held_out_task is None else canonical_digest(held_out_task.to_dict()),
                        "held_out_oracles": None if held_out_oracle_bundle is None else canonical_digest(held_out_oracle_bundle)}
+        self.ledger.seal_run(run_id, canonical_digest(sealed_data))
         cached = self._results.get(run_id)
         if cached is not None:
             if cached.manifest.get("sealed") != sealed_data:
@@ -186,7 +187,7 @@ class ExperimentOrchestrator:
         self.transition(LifecyclePhase.GENERATE)
         for seed in seeds:
             self._verify_bindings(spec, sealed)
-            generated = self._run_job(run_id, "generate", {"sealed": sealed_data, "seed": seed},
+            generated = self._run_job(run_id, "generate", {"sealed": sealed_data, "seed": seed, "generation_plan": sealed_data["plan"]},
                 lambda: generate_candidates(self.target_registry.resolve(bindings.generation.target_id), task, generation_plan, (seed,), store=self.artifact_store)[0],
                 lambda data: __import__("experiment_kernel.contracts", fromlist=["Candidate"]).Candidate.from_dict(data), retries, attempts)
             if generated is None:
@@ -235,7 +236,7 @@ class ExperimentOrchestrator:
                 generated = self._run_job(run_id, "heldout_generate", {"sealed": sealed_data,
                     "held_out_task": canonical_digest(held_out_task.to_dict()), "generation_plan": canonical_digest(held_plan),
                     "checkpoint": training_result.checkpoint.digest, "seed": seed},
-                    lambda seed=seed: generate_candidates(self.target_registry.resolve(bindings.generation.target_id), held_out_task, held_plan, (seed,), store=self.artifact_store, checkpoint_digest=training_result.checkpoint.digest)[0],
+                    lambda seed=seed: generate_candidates(self.target_registry.resolve(bindings.generation.target_id), held_out_task, held_plan, (seed,), store=self.artifact_store, checkpoint_digest=training_result.checkpoint.digest, task_release=spec.task_release, split=spec.splits.held_out)[0],
                     lambda data: __import__("experiment_kernel.contracts", fromlist=["Candidate"]).Candidate.from_dict(data), retries, attempts)
                 if generated is None: return self._incomplete(run_id, attempts, sealed_data)
                 held = generated.candidate if isinstance(generated, GeneratedCandidate) else generated

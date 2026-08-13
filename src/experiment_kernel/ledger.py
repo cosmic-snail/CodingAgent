@@ -39,7 +39,7 @@ class JobLedger:
         try:
             connection.execute("PRAGMA journal_mode = WAL")
             connection.executescript("""
-                CREATE TABLE IF NOT EXISTS runs (run_id TEXT PRIMARY KEY, state TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS runs (run_id TEXT PRIMARY KEY, state TEXT NOT NULL, seal_digest TEXT);
                 CREATE TABLE IF NOT EXISTS jobs (
                     job_id INTEGER PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(run_id),
                     stage TEXT NOT NULL, logical_input_digest TEXT NOT NULL, state TEXT NOT NULL,
@@ -55,6 +55,21 @@ class JobLedger:
             """)
         finally:
             connection.close()
+
+    def seal_run(self, run_id, seal_digest):
+        run_id, seal_digest = self._id(run_id, "run_id"), self._digest(seal_digest)
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute("SELECT seal_digest FROM runs WHERE run_id=?", (run_id,)).fetchone()
+            if row is None:
+                connection.execute("INSERT INTO runs(run_id,state,seal_digest) VALUES (?,'pending',?)", (run_id, seal_digest))
+            elif row[0] != seal_digest:
+                raise LedgerConflictError("run seal is immutable")
+            connection.commit()
+        except Exception:
+            connection.rollback(); raise
+        finally: connection.close()
 
     @staticmethod
     def _id(value, field):
