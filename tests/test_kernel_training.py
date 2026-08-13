@@ -53,7 +53,9 @@ class KernelTrainingTests(unittest.TestCase):
         for split in ("train", "development"):
             with self.subTest(split=split), self.assertRaises(SchemaError):
                 build_checkpoint_evaluation("sha256:" + "a" * 64, split)
-        request = build_checkpoint_evaluation("sha256:" + "a" * 64, "held_out")
+        request = build_checkpoint_evaluation(
+            CheckpointArtifact(1, "model", "checkpoints/model", "sha256:" + "a" * 64), "held_out"
+        )
         self.assertEqual(request["split"], "held_out")
         self.assertEqual(request["checkpoint_lineage"]["checkpoint_digest"], "sha256:" + "a" * 64)
         self.assertNotIn("training_outputs", request)
@@ -96,6 +98,32 @@ class KernelTrainingTests(unittest.TestCase):
         request = TrainingRequest(1, "train-plan/v1", ())
         self.assertIsNone(submit_training(spec, Registry(), adapter, request))
         self.assertEqual(adapter.requests, [])
+
+    def test_submit_training_rejects_adapter_result_for_another_request(self):
+        request = TrainingRequest(1, "train-plan/v1", ())
+        other = TrainingRequest(1, "other-plan/v1", ())
+        class Spec:
+            training_plan = "train-plan/v1"
+            class targets:
+                training = "trainer"
+        class Registry:
+            def resolve(self, target_id):
+                return object()
+        class BadAdapter:
+            adapter_id = "bad"
+            adapter_version = "bad/v1"
+            def train(self, ignored):
+                return FakeTrainerAdapter("fake").train(other)
+        with self.assertRaises(SchemaError):
+            submit_training(Spec(), Registry(), BadAdapter(), request)
+
+    def test_checkpoint_evaluation_requires_checkpoint_artifact(self):
+        class FakeCheckpoint:
+            digest = "sha256:" + "a" * 64
+        with self.assertRaises(SchemaError):
+            build_checkpoint_evaluation(FakeCheckpoint(), "held_out")
+        checkpoint = CheckpointArtifact(1, "model", "checkpoints/model", "sha256:" + "a" * 64)
+        self.assertEqual(build_checkpoint_evaluation(checkpoint, "held_out")["checkpoint_lineage"]["checkpoint_digest"], checkpoint.digest)
 
 
 if __name__ == "__main__":

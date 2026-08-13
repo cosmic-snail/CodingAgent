@@ -211,15 +211,21 @@ def submit_training(spec: Any, registry: Any, adapter: TrainerAdapter, request: 
     # Resolution is intentional after the disabled guard: disabled specs must
     # not contact or even resolve a training target.
     registry.resolve(target_id)
-    return adapter.train(request)
+    result = adapter.train(request)
+    if not isinstance(result, TrainingResult):
+        raise SchemaError("trainer adapter must return a TrainingResult")
+    if result.request_digest != request.request_digest:
+        raise SchemaError("training result request_digest does not match request")
+    return result
 
 
 def build_checkpoint_evaluation(checkpoint: Any, split: str) -> dict[str, Any]:
     """Create a held-out-only generation plan from checkpoint lineage alone."""
     if split != "held_out":
         raise SchemaError("checkpoint evaluation split must be held_out")
-    digest = checkpoint.digest if hasattr(checkpoint, "digest") else checkpoint
-    digest = _digest(digest, "checkpoint_digest")
+    if not isinstance(checkpoint, CheckpointArtifact):
+        raise SchemaError("checkpoint must be a CheckpointArtifact")
+    digest = checkpoint.digest
     lineage = {"checkpoint_digest": digest}
     base = {"schema_version": 1, "kind": "checkpoint_evaluation", "split": "held_out",
             "checkpoint_lineage": lineage, "generation": {"checkpoint_digest": digest}}
