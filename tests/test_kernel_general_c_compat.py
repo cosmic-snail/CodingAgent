@@ -151,8 +151,8 @@ def evidence_snapshot(root: Path) -> dict[str, tuple[int, int, int, str]]:
 
 def digest_manifest(root: Path) -> dict[str, str]:
     return {
-        source.parent.name: hashlib.sha256(source.read_bytes()).hexdigest()
-        for source in sorted((root / "generated").glob("*/code.c"))
+        task_id: hashlib.sha256(read_evidence_bytes(root, f"generated/{task_id}/code.c")).hexdigest()
+        for task_id in load_frozen_evidence()["code_c"]
     }
 
 
@@ -164,8 +164,21 @@ def parse_frozen_results(summary_bytes: bytes, csv_bytes: bytes) -> tuple[dict, 
     summary = json.loads(summary_bytes)
     rows = list(csv.DictReader(csv_bytes.decode().splitlines()))
     required = {"total_tasks", "test_cases", "Compile@1", "Functional@1", "TestPassRate"}
-    if not isinstance(summary, dict) or set(summary) < required or not all(row.get("id") for row in rows):
+    columns = {"id", "compile", "functional", "test_pass_rate", "error_type"}
+    if (not isinstance(summary, dict) or set(summary) < required or not rows or
+            any(not columns <= set(row) for row in rows) or len({row["id"] for row in rows}) != len(rows)):
         raise ValueError("malformed frozen result evidence")
+    try:
+        compile_total = sum(int(row["compile"]) for row in rows)
+        functional_total = sum(int(row["functional"]) for row in rows)
+        rates = [float(row["test_pass_rate"]) for row in rows]
+    except (TypeError, ValueError) as exc:
+        raise ValueError("malformed frozen result evidence") from exc
+    if any(row["compile"] not in {"0", "1"} or row["functional"] not in {"0", "1"} or not 0 <= rate <= 1 for row, rate in zip(rows, rates)):
+        raise ValueError("malformed frozen result evidence")
+    if (summary["total_tasks"] != len(rows) or summary["Compile@1"] != compile_total / len(rows) or
+            summary["Functional@1"] != functional_total / len(rows) or summary["TestPassRate"] != sum(rates) / len(rows)):
+        raise ValueError("contradictory frozen result evidence")
     return summary, rows
 
 
@@ -197,6 +210,7 @@ class GeneralCCompatibilityTests(unittest.TestCase):
             {name: summary[name] for name in ("Compile@1", "Functional@1", "TestPassRate")},
             {"Compile@1": 1.0, "Functional@1": 1.0, "TestPassRate": 1.0},
         )
+        self.assertTrue(all(row["error_type"] == "pass" and row["compile"] == row["functional"] == "1" and row["test_pass_rate"] == "1.00" for row in result_rows))
 
     def test_profile_exposes_each_frozen_task_and_baseline_metric_meanings(self):
         profile = GeneralCProfile()
@@ -284,6 +298,13 @@ class GeneralCCompatibilityTests(unittest.TestCase):
     def test_malformed_hash_verified_result_payload_is_rejected_by_parser(self):
         with self.assertRaisesRegex(ValueError, "malformed"):
             parse_frozen_results(b'{"total_tasks": 12}', b"id\n")
+
+    def test_contradictory_csv_is_rejected_by_parser(self):
+        with self.assertRaisesRegex(ValueError, "contradictory"):
+            parse_frozen_results(
+                b'{"total_tasks":1,"test_cases":{"passed":1,"total":1},"Compile@1":1.0,"Functional@1":1.0,"TestPassRate":1.0}',
+                b"id,compile,functional,test_pass_rate,error_type\ntask,1,0,1.00,pass\n",
+            )
 
 
 if __name__ == "__main__":
