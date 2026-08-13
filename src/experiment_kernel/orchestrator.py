@@ -139,27 +139,13 @@ class ExperimentOrchestrator:
         return None
 
     def run(self, spec: Any, raw_task: object, generation_plan: Mapping[str, Any], seeds: Sequence[Any],
-            oracle_bundle: Mapping[str, Any], *, trainer: Any = None, reward_policy: Any = None,
+            oracle_bundle: Mapping[str, Any], *, held_out_task: Any = None, held_out_oracle_bundle: Mapping[str, Any] | None = None, trainer: Any = None, reward_policy: Any = None,
             run_id: str | None = None, retries: int = 0) -> OrchestrationResult:
         if not isinstance(retries, int) or retries < 0:
             raise SchemaError("retries must be a non-negative integer")
         run_id = run_id or getattr(spec, "experiment_id", None)
         if not isinstance(run_id, str) or not run_id:
             raise SchemaError("run_id is required")
-        if run_id in self._results:
-            return self._results[run_id]
-        prior = self.ledger.latest_stage_result(run_id, "publish")
-        if prior and prior["state"] == "succeeded" and prior["result_digest"]:
-            manifest = self._load(prior["result_digest"])
-            if not prior["published"]:
-                receipt = self.publisher.lookup_receipt(run_id, prior["result_digest"])
-                if receipt is None:
-                    receipt = self.publisher.publish(run_id, prior["result_digest"], manifest)
-                self._verify_receipt(receipt, run_id, prior["result_digest"])
-                self.ledger.publish(prior["job_id"], prior["result_digest"])
-            result = OrchestrationResult(run_id, LifecyclePhase.PUBLISH, "succeeded", manifest)
-            self._results[run_id] = result
-            return result
         self._phase = None
         self.transition(LifecyclePhase.VALIDATE)
         profile = self.profile_registry.resolve(spec.domain_profile)
@@ -170,8 +156,30 @@ class ExperimentOrchestrator:
         bindings = self.target_registry.preflight(spec)
         sealed = {role: canonical_digest(_binding_identity(binding)) for role, binding in
                   (("generation", bindings.generation), ("evaluation", bindings.evaluation), ("training", bindings.training)) if binding is not None}
+        if spec.training_plan is not None:
+            if held_out_task is None or held_out_oracle_bundle is None:
+                raise SchemaError("training requires explicit held-out task and oracle bundle")
+            if canonical_digest(held_out_task.to_dict()) == canonical_digest(task.to_dict()) or canonical_digest(held_out_oracle_bundle) == canonical_digest(oracle_bundle):
+                raise SchemaError("held-out task and oracle bundle must be distinct")
         sealed_data = {"spec": canonical_digest(spec.to_dict()), "task": canonical_digest(task.to_dict()),
-                       "plan": canonical_digest(generation_plan), "oracles": canonical_digest(oracle_bundle), "targets": sealed}
+                       "plan": canonical_digest(generation_plan), "oracles": canonical_digest(oracle_bundle), "targets": sealed,
+                       "retries": retries, "held_out_task": None if held_out_task is None else canonical_digest(held_out_task.to_dict()),
+                       "held_out_oracles": None if held_out_oracle_bundle is None else canonical_digest(held_out_oracle_bundle)}
+        cached = self._results.get(run_id)
+        if cached is not None:
+            if cached.manifest.get("sealed") != sealed_data:
+                raise SchemaError("cached run sealed inputs do not match")
+            return cached
+        prior = self.ledger.latest_stage_result(run_id, "publish")
+        if prior and prior["state"] == "succeeded" and prior["result_digest"]:
+            manifest = self._load(prior["result_digest"])
+            if manifest.get("sealed") != sealed_data:
+                raise SchemaError("published run sealed inputs do not match")
+            if not prior["published"]:
+                receipt = self.publisher.lookup_receipt(run_id, prior["result_digest"])
+                if receipt is None: receipt = self.publisher.publish(run_id, prior["result_digest"], manifest)
+                self._verify_receipt(receipt, run_id, prior["result_digest"]); self.ledger.publish(prior["job_id"], prior["result_digest"])
+            result = OrchestrationResult(run_id, LifecyclePhase.PUBLISH, "succeeded", manifest); self._results[run_id] = result; return result
         self._put_json(sealed_data)
         attempts: list[dict[str, Any]] = []
         candidates, evidences, signals = [], [], []
@@ -225,20 +233,20 @@ class ExperimentOrchestrator:
             for seed in seeds:
                 self._verify_bindings(spec, sealed)
                 generated = self._run_job(run_id, "heldout_generate", {"sealed": sealed_data,
-                    "held_out_task": canonical_digest(task.to_dict()), "generation_plan": canonical_digest(held_plan),
+                    "held_out_task": canonical_digest(held_out_task.to_dict()), "generation_plan": canonical_digest(held_plan),
                     "checkpoint": training_result.checkpoint.digest, "seed": seed},
-                    lambda seed=seed: generate_candidates(self.target_registry.resolve(bindings.generation.target_id), task, held_plan, (seed,), store=self.artifact_store, checkpoint_digest=training_result.checkpoint.digest)[0],
+                    lambda seed=seed: generate_candidates(self.target_registry.resolve(bindings.generation.target_id), held_out_task, held_plan, (seed,), store=self.artifact_store, checkpoint_digest=training_result.checkpoint.digest)[0],
                     lambda data: __import__("experiment_kernel.contracts", fromlist=["Candidate"]).Candidate.from_dict(data), retries, attempts)
                 if generated is None: return self._incomplete(run_id, attempts, sealed_data)
                 held = generated.candidate if isinstance(generated, GeneratedCandidate) else generated
                 held_out_candidates.append(held)
                 def held_evaluate(held=held):
                     self._verify_bindings(spec, sealed)
-                    result = evaluate_candidate(self.target_registry.resolve(bindings.evaluation.target_id), held, oracle_bundle)
+                    result = evaluate_candidate(self.target_registry.resolve(bindings.evaluation.target_id), held, held_out_oracle_bundle)
                     if any(s.status is StageStatus.INFRASTRUCTURE_ERROR for s in result.stages): raise InfrastructureError("held-out infrastructure error")
                     if any(s.status is StageStatus.ORACLE_ERROR for s in result.stages): raise OracleError("held-out oracle error")
                     return result
-                evidence = self._run_job(run_id, "heldout_evaluate", {"sealed": sealed_data, "oracle": sealed_data["oracles"], "checkpoint": training_result.checkpoint.digest, "candidate": held.candidate_id}, held_evaluate,
+                evidence = self._run_job(run_id, "heldout_evaluate", {"sealed": sealed_data, "oracle": sealed_data["held_out_oracles"], "checkpoint": training_result.checkpoint.digest, "candidate": held.candidate_id}, held_evaluate,
                     lambda data: __import__("experiment_kernel.contracts", fromlist=["ExecutionEvidence"]).ExecutionEvidence.from_dict(data), retries, attempts)
                 if evidence is None: return self._incomplete(run_id, attempts, sealed_data)
                 held_out_evidence.append(evidence)

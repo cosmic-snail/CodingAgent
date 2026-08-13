@@ -19,6 +19,7 @@ from experiment_kernel.targets import (
 )
 from experiment_kernel.training import FakeTrainerAdapter, FunctionalGatePolicy
 from experiment_kernel.canonical import canonical_digest
+from experiment_kernel.contracts import TaskSpec
 
 
 D = lambda char: "sha256:" + char * 64
@@ -142,7 +143,8 @@ class OrchestratorTests(unittest.TestCase):
         directory, generated, evaluated, orchestrator, publisher = setup("train/v1")
         self.addCleanup(directory.cleanup)
         policy = FunctionalGatePolicy(1, "fake/v1", "fake/functional", {"fake/score": 1})
-        result = orchestrator.run(make_spec("train/v1"), {"id": "task", "description": "x", "signature": "int f(void);"}, {"model": "fake", "system_prompt": "C", "sampling": {}}, (1,), {"limits": {}}, trainer=FakeTrainerAdapter(), reward_policy=policy)
+        held = TaskSpec(1, "held", {"description": "held", "signature": "int f(void);"})
+        result = orchestrator.run(make_spec("train/v1"), {"id": "task", "description": "x", "signature": "int f(void);"}, {"model": "fake", "system_prompt": "C", "sampling": {}}, (1,), {"limits": {}}, held_out_task=held, held_out_oracle_bundle={"limits": {"held": D("e")}}, trainer=FakeTrainerAdapter(), reward_policy=policy)
         self.assertIsNotNone(result.manifest["training"])
         self.assertEqual(result.manifest["checkpoint_evaluation"]["split"], "held_out")
         self.assertEqual(generated.calls.count("generate"), 2)
@@ -152,7 +154,7 @@ class OrchestratorTests(unittest.TestCase):
         self.assertEqual(generated.requests[1]["checkpoint_digest"], result.manifest["training"]["checkpoint"]["digest"])
         held_plan = {"model": "fake", "system_prompt": "C", "sampling": {}, "task_revision": "held_out"}
         sealed = result.manifest["sealed"]
-        held_input = {"sealed": sealed, "held_out_task": canonical_digest(result.manifest["task"]),
+        held_input = {"sealed": sealed, "held_out_task": canonical_digest(held.to_dict()),
                       "generation_plan": canonical_digest(held_plan), "checkpoint": result.manifest["training"]["checkpoint"]["digest"], "seed": 1}
         self.assertIsNotNone(orchestrator.ledger.find_job("run", "heldout_generate", canonical_digest({"input": held_input, "retry": 0})))
         changed = {**held_input, "generation_plan": canonical_digest({**held_plan, "system_prompt": "changed"})}
