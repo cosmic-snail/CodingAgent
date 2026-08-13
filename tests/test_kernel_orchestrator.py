@@ -45,12 +45,13 @@ class Target:
         self.endpoint, self.options = "https://fake.example", {}
         self.bundle = DeploymentBundle(D("a" if kind == "generation" else "b" if kind == "evaluation" else "c"))
         self.capability = CapabilityManifest("linux", frozenset({"verified_no_network"}), "v1")
-        self.response, self.calls = response, []
+        self.response, self.calls, self.requests = response, [], []
     def capabilities(self): return self.capability
     def health(self): return HealthReport(True, "https", "v1")
     def prepare(self, bundle): return DeploymentReceipt(bundle.digest)
     def generate(self, request):
         self.calls.append("generate")
+        self.requests.append(request)
         return {"choices": [{"message": {"content": "```c\nint f(void) { return 1; }\n```"}}]}
     def evaluate(self, request):
         self.calls.append("evaluate")
@@ -140,6 +141,8 @@ class OrchestratorTests(unittest.TestCase):
         self.assertEqual(generated.calls.count("generate"), 2)
         self.assertEqual(evaluated.calls.count("evaluate"), 2)
         self.assertEqual(len(result.manifest["held_out"]["evidence"]), 1)
+        self.assertIsNone(generated.requests[0]["checkpoint_digest"])
+        self.assertEqual(generated.requests[1]["checkpoint_digest"], result.manifest["training"]["checkpoint"]["digest"])
 
     def test_fresh_resume_requeues_incomplete_exact_job(self):
         directory, generated, evaluated, first, publisher = setup()

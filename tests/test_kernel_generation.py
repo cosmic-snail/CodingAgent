@@ -33,10 +33,17 @@ class FakeGenerationTarget:
 class KernelGenerationTests(unittest.TestCase):
     def test_request_has_exact_device_neutral_fields(self):
         request = build_generation_request(task(), plan(), seed=20260812)
-        self.assertEqual(set(request), {"task", "messages", "model", "sampling", "seed"})
+        self.assertEqual(set(request), {"task", "messages", "model", "sampling", "seed", "checkpoint_digest"})
+        self.assertIsNone(request["checkpoint_digest"])
         self.assertEqual(request["seed"], 20260812)
         self.assertNotIn("endpoint", request)
         self.assertNotIn("host", repr(request))
+
+    def test_checkpoint_digest_is_a_valid_identity_bearing_request_field(self):
+        first = build_generation_request(task(), plan(), 1, checkpoint_digest="sha256:" + "a" * 64)
+        second = build_generation_request(task(), plan(), 1, checkpoint_digest="sha256:" + "b" * 64)
+        self.assertNotEqual(__import__("experiment_kernel").canonical_digest(first), __import__("experiment_kernel").canonical_digest(second))
+        with self.assertRaises(SchemaError): build_generation_request(task(), plan(), 1, checkpoint_digest="bad")
 
     def test_one_fixed_seed_request_retains_raw_and_source_hashes(self):
         raw = {"choices": [{"message": {"content": "```c\nint f(int x) { return x; }\n```"}}]}

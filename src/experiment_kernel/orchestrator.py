@@ -208,7 +208,7 @@ class ExperimentOrchestrator:
             for seed in seeds:
                 self._verify_bindings(spec, sealed)
                 generated = self._run_job(run_id, "heldout_generate", {"checkpoint": training_result.checkpoint.digest, "seed": seed},
-                    lambda seed=seed: generate_candidates(self.target_registry.resolve(bindings.generation.target_id), task, held_plan, (seed,), store=self.artifact_store)[0],
+                    lambda seed=seed: generate_candidates(self.target_registry.resolve(bindings.generation.target_id), task, held_plan, (seed,), store=self.artifact_store, checkpoint_digest=training_result.checkpoint.digest)[0],
                     lambda data: __import__("experiment_kernel.contracts", fromlist=["Candidate"]).Candidate.from_dict(data), retries, attempts)
                 if generated is None: return self._incomplete(run_id, attempts, sealed_data)
                 held = generated.candidate if isinstance(generated, GeneratedCandidate) else generated
@@ -238,8 +238,8 @@ class ExperimentOrchestrator:
         publication = self.ledger.add_job(run_id, "publish", manifest_digest)
         existing = self.ledger.find_job(run_id, "publish", manifest_digest)
         if existing["state"] != "succeeded":
-            claim = self.ledger.claim("orchestrator", float(self.clock()), 60)
-            if claim is None: raise TransitionError("publication was not claimable")
+            claim = self.ledger.claim_job(publication, "orchestrator", float(self.clock()), 60)
+            if claim is None or claim.job_id != publication: raise TransitionError("publication was not claimable")
             self.ledger.complete(claim.attempt_id, manifest_digest)
         # Publisher is the atomic no-replace boundary.  Its verified truthy
         # receipt is required before the ledger records publication.

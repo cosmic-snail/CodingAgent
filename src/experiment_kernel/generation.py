@@ -8,7 +8,7 @@ from typing import Any
 
 from .artifacts import ArtifactRef
 from .canonical import canonical_digest
-from .contracts import Candidate, SchemaError, TaskSpec, _frozen_json, _plain_json, _reject_nonportable_data, _sampling, _text
+from .contracts import Candidate, SchemaError, TaskSpec, _digest, _frozen_json, _plain_json, _reject_nonportable_data, _sampling, _text
 
 
 @dataclass(frozen=True)
@@ -60,7 +60,7 @@ def _task_prompt_data(task: TaskSpec) -> Mapping[str, Any]:
     return legacy if isinstance(legacy, Mapping) else spec
 
 
-def build_generation_request(task: TaskSpec, plan: Mapping[str, Any], seed: Any) -> dict[str, Any]:
+def build_generation_request(task: TaskSpec, plan: Mapping[str, Any], seed: Any, *, checkpoint_digest: str | None = None) -> dict[str, Any]:
     """Return the entire portable provider request, with exactly five fields."""
     if not isinstance(task, TaskSpec):
         raise SchemaError("task must be a TaskSpec")
@@ -76,7 +76,8 @@ def build_generation_request(task: TaskSpec, plan: Mapping[str, Any], seed: Any)
     _frozen_json(seed, "seed")
     _reject_nonportable_data(seed, "seed")
     messages = build_messages(system_prompt, _task_prompt_data(task))
-    return {"task": task.to_dict(), "messages": messages, "model": model, "sampling": sampling, "seed": seed}
+    if checkpoint_digest is not None: _digest(checkpoint_digest, "checkpoint_digest")
+    return {"task": task.to_dict(), "messages": messages, "model": model, "sampling": sampling, "seed": seed, "checkpoint_digest": checkpoint_digest}
 
 
 def extract_response_text(raw_response: Any) -> str:
@@ -103,12 +104,12 @@ def _raw_bytes(raw_response: Any) -> bytes:
         raise SchemaError("generation response must be JSON serializable") from exc
 
 
-def generate_candidates(target: Any, task: TaskSpec, plan: Mapping[str, Any], seeds: Sequence[Any], *, store: Any = None) -> tuple[Candidate | GeneratedCandidate, ...]:
+def generate_candidates(target: Any, task: TaskSpec, plan: Mapping[str, Any], seeds: Sequence[Any], *, store: Any = None, checkpoint_digest: str | None = None) -> tuple[Candidate | GeneratedCandidate, ...]:
     """Issue exactly one n=1 request for every fixed seed and create candidates."""
     if not isinstance(seeds, (tuple, list)):
         raise SchemaError("seeds must be a sequence")
     # Validate the whole batch before contacting a provider.
-    requests = tuple(build_generation_request(task, plan, seed) for seed in seeds)
+    requests = tuple(build_generation_request(task, plan, seed, checkpoint_digest=checkpoint_digest) for seed in seeds)
     candidates = []
     for seed, request in zip(seeds, requests):
         raw_response = target.generate(request)
