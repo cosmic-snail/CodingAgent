@@ -6,11 +6,11 @@ targets:
     credential_env: KERNEL_API_TOKEN
     capabilities: {os: linux, features: [asan, verified_no_network], revision: cap-b}
     health: {healthy: true, protocol: https, protocol_version: v1}
-    deployment: {bundle_digest: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}
+    deployment: {bundle_digest: sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc, receipt_bundle_digest: sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc}
   - target_id: evaluation_current
     kind: evaluation
     endpoint: https://b.example/evaluate
     options: {provider: runtime-b}
     capabilities: {os: linux, features: [asan, verified_no_network], revision: cap-e-b}
     health: {healthy: true, protocol: https, protocol_version: v1}
-    deployment: {bundle_digest: sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb}
+    deployment: {bundle_digest: sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd, receipt_bundle_digest: sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd}

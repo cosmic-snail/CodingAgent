@@ -49,7 +49,9 @@ class KernelCliTests(unittest.TestCase):
     def test_unknown_command_or_option_returns_nonzero(self):
         for arguments in (("unknown",), ("validate", "--not-a-field", "x")):
             with self.subTest(arguments=arguments):
-                self.assertNotEqual(cli.main(list(arguments), stderr=io.StringIO()), 0)
+                errors = io.StringIO()
+                self.assertNotEqual(cli.main(list(arguments), stderr=errors), 0)
+                self.assertIn("error:", errors.getvalue())
 
     def test_run_uses_only_injected_reviewed_runtime(self):
         calls = []

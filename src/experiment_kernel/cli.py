@@ -19,8 +19,18 @@ from .targets import TargetRegistry
 RuntimeFactory = Callable[[Optional[ExperimentSpec], TargetRegistry, argparse.Namespace], Any]
 
 
+class _ArgumentParseError(ValueError):
+    pass
+
+
+class _ArgumentParser(argparse.ArgumentParser):
+    """Route parse failures through ``main`` instead of process-global stderr."""
+    def error(self, message: str) -> None:
+        raise _ArgumentParseError(self.format_usage().rstrip() + "\n" + self.prog + ": error: " + message)
+
+
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="experiment-kernel")
+    parser = _ArgumentParser(prog="experiment-kernel")
     commands = parser.add_subparsers(dest="command", required=True)
     validate = commands.add_parser("validate")
     validate.add_argument("--spec", required=True)
@@ -85,6 +95,9 @@ def main(argv: Optional[Sequence[str]] = None, *, runtime_factory: Optional[Runt
     parser = _parser()
     try:
         args = parser.parse_args(argv)
+    except _ArgumentParseError as exc:
+        print(str(exc), file=stderr)
+        return 2
     except SystemExit as exc:
         return int(exc.code)
     try:
