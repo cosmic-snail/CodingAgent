@@ -10,7 +10,10 @@ evaluator, or contacting a trainer.
 - Frozen result summary: Compile@1 = 12/12, Functional@1 = 12/12, and
   TestPassRate = 73/73 (all `1.0`).
 - Baseline `generated/*/code.c` manifest: 12 files, asserted before and after
-  every acceptance-test method.
+  every acceptance-test method. The committed
+  [`general_c_baseline_v0_1.json`](../tests/fixtures/general_c_baseline_v0_1.json)
+  fixture also pins the canonical evidence checkout, source commit, and exact
+  SHA-256 values for `results/summary.json` and `results/results.csv`.
 
 | Task | SHA-256 of `code.c` |
 | --- | --- |
@@ -27,9 +30,19 @@ evaluator, or contacting a trainer.
 | c011_fib | `5a67101e75d8e71061a882d3140ea2696bcfc2793b392f700212bd0eacd12eac` |
 | c012_is_prime | `7879e4137467913d420fd0582c567236fde5427faa0e066c59dd5264a6a81462` |
 
-In a disposable worktree, ignored baseline artifacts are read from the shared
-canonical checkout by default. Set `GENERAL_C_BASELINE_ROOT` to an explicit,
-read-only evidence checkout when that layout is unavailable.
+The compatibility source is deliberately not layout-discovered: it must resolve
+to the fixture's configured canonical checkout and its exact historical git
+commit. `GENERAL_C_BASELINE_ROOT` is only an explicit spelling of that same
+path; any other root is rejected. The test rejects symlinked or out-of-root
+sources, verifies each pinned digest, and snapshots every source file's device,
+inode, size, and digest before and after each test. This proves the test itself
+performed no evidence write even though the historical working copy's files are
+owner-writable.
+
+The pinned result-file hashes are:
+
+- `results/summary.json`: `a895a2b4907e12ce043f1ddabc5e1e3c4829b192af2dbb1b110a393dab068f96`
+- `results/results.csv`: `0d0d1cdac1f1c130d0a6ecaa76109d28d724232f3e027afe221ca784f0e9c4a1`
 
 ## Meaning and failure mapping
 

@@ -9,7 +9,10 @@ import csv
 import hashlib
 import json
 import os
+import stat
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -38,19 +41,80 @@ FROZEN_CODE_DIGESTS = {
     "c012_is_prime": "7879e4137467913d420fd0582c567236fde5427faa0e066c59dd5264a6a81462",
 }
 
+EVIDENCE_FIXTURE = REPO / "tests/fixtures/general_c_baseline_v0_1.json"
 
-def baseline_root() -> Path:
-    """Locate ignored frozen evidence without treating it as a test output."""
-    override = os.environ.get("GENERAL_C_BASELINE_ROOT")
-    if override:
-        return Path(override)
-    if (REPO / "generated").is_dir():
-        return REPO
-    # Worktrees intentionally exclude ignored baseline artifacts; their shared
-    # checkout is the read-only evidence source for this acceptance test.
-    if REPO.parent.name == ".worktrees":
-        return REPO.parent.parent
-    return REPO
+
+def load_frozen_evidence() -> dict:
+    fixture = json.loads(EVIDENCE_FIXTURE.read_text())
+    if set(fixture) != {"canonical_root", "source_commit", "code_c", "result_files"}:
+        raise ValueError("frozen evidence fixture has an invalid schema")
+    return fixture
+
+
+def require_read_only(path: Path) -> None:
+    """Reject a fixture source that could be changed by this process owner."""
+    if stat.S_IMODE(path.stat().st_mode) & 0o222:
+        raise ValueError(f"evidence source is writable: {path}")
+
+
+def _regular_file(root: Path, relative: str) -> Path:
+    path = root / relative
+    if path.is_symlink() or not path.is_file() or path.resolve().parent != (root / Path(relative).parent).resolve():
+        raise ValueError(f"evidence source is not a regular contained file: {relative}")
+    return path
+
+
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def validate_baseline_root(root: Path, fixture: dict) -> Path:
+    """Accept only the configured historical checkout and exact artifact bytes."""
+    expected_root = Path(fixture["canonical_root"])
+    try:
+        resolved_root = root.resolve(strict=True)
+    except FileNotFoundError as exc:
+        raise ValueError("baseline root is not the configured canonical checkout") from exc
+    if root.absolute() != resolved_root or resolved_root != expected_root.resolve(strict=True):
+        raise ValueError("baseline root is not the configured canonical checkout")
+    if not (resolved_root / ".git").exists():
+        raise ValueError("baseline root is not a git checkout")
+    top_level = subprocess.run(
+        ["git", "-C", str(resolved_root), "rev-parse", "--show-toplevel"],
+        check=True, capture_output=True, text=True,
+    ).stdout.strip()
+    head = subprocess.run(
+        ["git", "-C", str(resolved_root), "rev-parse", "HEAD"],
+        check=True, capture_output=True, text=True,
+    ).stdout.strip()
+    if Path(top_level).resolve() != resolved_root or head != fixture["source_commit"]:
+        raise ValueError("baseline checkout has an unexpected git identity")
+    expected_files = {
+        **{f"generated/{task_id}/code.c": digest for task_id, digest in fixture["code_c"].items()},
+        **fixture["result_files"],
+    }
+    for relative, expected_digest in expected_files.items():
+        path = _regular_file(resolved_root, relative)
+        if _sha256(path) != expected_digest:
+            raise ValueError(f"baseline evidence digest mismatch: {relative}")
+    return resolved_root
+
+
+def resolve_baseline_root(environment: dict[str, str] | None = None) -> Path:
+    fixture = load_frozen_evidence()
+    environment = os.environ if environment is None else environment
+    configured = environment.get("GENERAL_C_BASELINE_ROOT", fixture["canonical_root"])
+    return validate_baseline_root(Path(configured), fixture)
+
+
+def evidence_snapshot(root: Path) -> dict[str, tuple[int, int, int, str]]:
+    fixture = load_frozen_evidence()
+    paths = [*(f"generated/{task_id}/code.c" for task_id in fixture["code_c"]), *fixture["result_files"]]
+    return {
+        relative: (path.stat().st_dev, path.stat().st_ino, path.stat().st_size, _sha256(path))
+        for relative in paths
+        for path in (_regular_file(root, relative),)
+    }
 
 
 def digest_manifest(root: Path) -> dict[str, str]:
@@ -67,11 +131,13 @@ def evidence(candidate: str, stages: tuple[StageResult, ...]) -> ExecutionEviden
 class GeneralCCompatibilityTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.baseline = baseline_root()
+        cls.baseline = resolve_baseline_root()
         cls.before_manifest = digest_manifest(cls.baseline)
+        cls.before_evidence = evidence_snapshot(cls.baseline)
 
     def tearDown(self):
         self.assertEqual(digest_manifest(self.baseline), self.before_manifest)
+        self.assertEqual(evidence_snapshot(self.baseline), self.before_evidence)
 
     def test_frozen_task_and_result_evidence_have_documented_counts(self):
         tasks = [json.loads(line) for line in (REPO / "data/general_c/tasks.jsonl").read_text().splitlines()]
@@ -153,6 +219,23 @@ class GeneralCCompatibilityTests(unittest.TestCase):
 
     def test_generated_code_manifest_is_frozen_before_and_after_acceptance(self):
         self.assertEqual(self.before_manifest, FROZEN_CODE_DIGESTS)
+
+    def test_baseline_root_rejects_an_arbitrary_override(self):
+        with self.assertRaisesRegex(ValueError, "canonical"):
+            resolve_baseline_root({"GENERAL_C_BASELINE_ROOT": "/tmp/forged"})
+
+    def test_baseline_root_rejects_mismatched_result_digest(self):
+        fixture = load_frozen_evidence()
+        forged = {**fixture, "result_files": {**fixture["result_files"], "results/summary.json": "0" * 64}}
+        with self.assertRaisesRegex(ValueError, "digest"):
+            validate_baseline_root(Path(fixture["canonical_root"]), forged)
+
+    def test_writable_evidence_file_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "code.c"
+            source.write_text("int f(void) { return 0; }\n")
+            with self.assertRaisesRegex(ValueError, "writable"):
+                require_read_only(source)
 
 
 if __name__ == "__main__":
