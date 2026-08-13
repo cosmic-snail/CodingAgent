@@ -147,6 +147,8 @@ classDiagram
 
 正式设计见 [`docs/superpowers/specs/2026-08-12-portable-experiment-kernel-design.md`](docs/superpowers/specs/2026-08-12-portable-experiment-kernel-design.md)，实施顺序见 [`docs/superpowers/plans/2026-08-12-portable-experiment-kernel.md`](docs/superpowers/plans/2026-08-12-portable-experiment-kernel.md)。SafeC 和未来工业控制 C 都作为 `DomainProfile` 复用这套内核。
 
+可迁移实验内核的本地校验、迁移流程与当前 fail-closed 运行边界见 [`docs/experiment-kernel.md`](docs/experiment-kernel.md)。
+
 ## 环境
 
 - **推理端**：远程机 `REMOTE_VLLM_HOST`（RTX 2080 Ti 11GB, tailscale），`vllm` conda 环境
