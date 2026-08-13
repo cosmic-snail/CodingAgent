@@ -2,15 +2,22 @@
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
 
-from experiment_kernel.artifacts import ArtifactCollisionError, ArtifactIntegrityError, ArtifactStore, UnsafeArtifactPathError  # noqa: E402
+from experiment_kernel import artifacts  # noqa: E402
+from experiment_kernel.artifacts import ArtifactCollisionError, ArtifactError, ArtifactIntegrityError, ArtifactStore, UnsafeArtifactPathError  # noqa: E402
 
 
 class ArtifactStoreTests(unittest.TestCase):
+    def test_constructor_fails_closed_without_posix_descriptor_capability(self):
+        with mock.patch.object(artifacts.os, "O_DIRECTORY", None):
+            with self.assertRaisesRegex(ArtifactError, "POSIX"):
+                ArtifactStore("/safe/root")
+
     def test_put_and_read_are_content_addressed_and_logical(self):
         with tempfile.TemporaryDirectory() as directory:
             store = ArtifactStore(Path(directory).resolve() / "evidence")
@@ -80,6 +87,19 @@ class ArtifactStoreTests(unittest.TestCase):
             target.write_bytes(b"bad")
             with self.assertRaises(ArtifactIntegrityError):
                 store.read_bytes(ref)
+
+    def test_preexisting_temp_name_is_not_unlinked_when_creation_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            store = ArtifactStore(root)
+            digest = store._digest(b"data")
+            temporary = root / "sha256" / digest[7:9] / ".artifact-fixed"
+            temporary.parent.mkdir(parents=True)
+            temporary.write_bytes(b"keep")
+            with mock.patch.object(artifacts.secrets, "token_hex", return_value="fixed"):
+                with self.assertRaises(FileExistsError):
+                    store.put_bytes(b"data", "application/octet-stream")
+            self.assertEqual(temporary.read_bytes(), b"keep")
 
 
 if __name__ == "__main__":

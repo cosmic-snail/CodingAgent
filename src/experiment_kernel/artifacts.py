@@ -1,4 +1,4 @@
-"""Local, content-addressed evidence storage with no path-bearing references."""
+"""POSIX-only descriptor-relative, content-addressed evidence storage."""
 from dataclasses import dataclass
 import hashlib
 import os
@@ -32,14 +32,20 @@ class ArtifactRef:
 
 class ArtifactStore:
     """Store bytes under ``sha256/aa/bb...`` without exposing local paths."""
-    _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    _FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW
 
     def __init__(self, root):
+        self._ensure_posix_capabilities()
         supplied = Path(root)
         if ".." in supplied.parts or supplied.is_symlink():
             raise UnsafeArtifactPathError("unsafe artifact root")
         self._root = Path(os.path.abspath(os.fspath(supplied)))
+
+    @staticmethod
+    def _ensure_posix_capabilities():
+        directory = getattr(os, "O_DIRECTORY", None)
+        nofollow = getattr(os, "O_NOFOLLOW", None)
+        if not isinstance(directory, int) or not isinstance(nofollow, int) or os.open not in os.supports_dir_fd:
+            raise ArtifactError("ArtifactStore requires POSIX descriptor-relative filesystem support")
 
     @staticmethod
     def _digest(data):
@@ -53,7 +59,7 @@ class ArtifactStore:
 
     def _open_directory(self, parent_fd, name, create=False):
         try:
-            return os.open(name, self._DIR_FLAGS, dir_fd=parent_fd)
+            return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
         except FileNotFoundError:
             if not create:
                 raise
@@ -62,14 +68,14 @@ class ArtifactStore:
             except FileExistsError:
                 pass
             try:
-                return os.open(name, self._DIR_FLAGS, dir_fd=parent_fd)
+                return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
             except OSError as error:
                 raise UnsafeArtifactPathError("unsafe artifact component") from error
         except OSError as error:
             raise UnsafeArtifactPathError("unsafe artifact component") from error
 
     def _root_fd(self):
-        fd = os.open(os.sep, self._DIR_FLAGS)
+        fd = os.open(os.sep, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             for part in self._root.parts:
                 if part != os.sep:
@@ -110,7 +116,7 @@ class ArtifactStore:
 
     def _read_file(self, directory_fd, name):
         try:
-            fd = os.open(name, self._FILE_FLAGS, dir_fd=directory_fd)
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory_fd)
         except FileNotFoundError:
             raise
         except OSError as error:
@@ -134,8 +140,10 @@ class ArtifactStore:
         digest = self._digest(data)
         directory_fd, name = self._artifact_directory(digest)
         temporary = ".artifact-" + secrets.token_hex(16)
+        temporary_owned = False
         try:
             temp_fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory_fd)
+            temporary_owned = True
             try:
                 self._write_all(temp_fd, data)
                 os.fsync(temp_fd)
@@ -150,10 +158,11 @@ class ArtifactStore:
             if self._digest(self._read_file(directory_fd, name)) != digest:
                 raise ArtifactIntegrityError("artifact failed digest verification")
         finally:
-            try:
-                os.unlink(temporary, dir_fd=directory_fd)
-            except FileNotFoundError:
-                pass
+            if temporary_owned:
+                try:
+                    os.unlink(temporary, dir_fd=directory_fd)
+                except FileNotFoundError:
+                    pass
             os.close(directory_fd)
         return ArtifactRef(digest=digest, media_type=media_type, size=len(data))
 
