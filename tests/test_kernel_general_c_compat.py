@@ -176,8 +176,22 @@ def parse_frozen_results(summary_bytes: bytes, csv_bytes: bytes) -> tuple[dict, 
         raise ValueError("malformed frozen result evidence") from exc
     if any(row["compile"] not in {"0", "1"} or row["functional"] not in {"0", "1"} or not 0 <= rate <= 1 for row, rate in zip(rows, rates)):
         raise ValueError("malformed frozen result evidence")
+    cases = summary["test_cases"]
+    if (not isinstance(cases, dict) or not isinstance(cases.get("passed"), int) or not isinstance(cases.get("total"), int) or
+            cases["total"] < 1 or not 0 <= cases["passed"] <= cases["total"]):
+        raise ValueError("malformed frozen result evidence")
+    for row in rows:
+        verdict = row["error_type"]
+        if verdict == "pass" and not (row["compile"] == row["functional"] == "1"):
+            raise ValueError("contradictory frozen result evidence")
+        if verdict == "compile_error" and row["compile"] != "0":
+            raise ValueError("contradictory frozen result evidence")
+        if verdict in {"runtime_error", "timeout", "wrong_answer", "unexpected_output"} and not (row["compile"] == "1" and row["functional"] == "0"):
+            raise ValueError("contradictory frozen result evidence")
+        if verdict in {"oracle_error", "infrastructure_error"} and row["functional"] == "1":
+            raise ValueError("contradictory frozen result evidence")
     if (summary["total_tasks"] != len(rows) or summary["Compile@1"] != compile_total / len(rows) or
-            summary["Functional@1"] != functional_total / len(rows) or summary["TestPassRate"] != sum(rates) / len(rows)):
+            summary["Functional@1"] != functional_total / len(rows) or summary["TestPassRate"] != cases["passed"] / cases["total"]):
         raise ValueError("contradictory frozen result evidence")
     return summary, rows
 
@@ -304,6 +318,13 @@ class GeneralCCompatibilityTests(unittest.TestCase):
             parse_frozen_results(
                 b'{"total_tasks":1,"test_cases":{"passed":1,"total":1},"Compile@1":1.0,"Functional@1":1.0,"TestPassRate":1.0}',
                 b"id,compile,functional,test_pass_rate,error_type\ntask,1,0,1.00,pass\n",
+            )
+
+    def test_pooled_rate_and_legacy_mapping_are_enforced(self):
+        with self.assertRaisesRegex(ValueError, "contradictory"):
+            parse_frozen_results(
+                b'{"total_tasks":2,"test_cases":{"passed":4,"total":6},"Compile@1":1.0,"Functional@1":0.5,"TestPassRate":0.5}',
+                b"id,compile,functional,test_pass_rate,error_type\na,1,1,0.75,pass\nb,1,0,0.50,wrong_answer\n",
             )
 
 
