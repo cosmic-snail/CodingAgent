@@ -172,3 +172,31 @@ class JobLedger:
             return row[0]
         finally:
             connection.close()
+
+    def find_job(self, run_id, stage, logical_input_digest):
+        """Return immutable job metadata, if this exact sealed job exists."""
+        run_id, stage = self._id(run_id, "run_id"), self._id(stage, "stage")
+        logical_input_digest = self._digest(logical_input_digest)
+        connection = self._connect()
+        try:
+            row = connection.execute("SELECT job_id, state, result_digest FROM jobs WHERE run_id=? AND stage=? AND logical_input_digest=?", (run_id, stage, logical_input_digest)).fetchone()
+            return None if row is None else {"job_id": row[0], "state": row[1], "result_digest": row[2]}
+        finally:
+            connection.close()
+
+    def is_published(self, job_id):
+        if not isinstance(job_id, int) or job_id < 1: raise ValueError("invalid job_id")
+        connection = self._connect()
+        try:
+            return connection.execute("SELECT 1 FROM publications WHERE job_id=?", (job_id,)).fetchone() is not None
+        finally:
+            connection.close()
+
+    def latest_stage_result(self, run_id, stage):
+        run_id, stage = self._id(run_id, "run_id"), self._id(stage, "stage")
+        connection = self._connect()
+        try:
+            row = connection.execute("SELECT job_id, state, result_digest FROM jobs WHERE run_id=? AND stage=? ORDER BY job_id DESC LIMIT 1", (run_id, stage)).fetchone()
+            return None if row is None else {"job_id": row[0], "state": row[1], "result_digest": row[2], "published": self.is_published(row[0])}
+        finally:
+            connection.close()

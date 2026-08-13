@@ -180,3 +180,16 @@ class ArtifactStore:
         if len(data) != ref.size or self._digest(data) != ref.digest:
             raise ArtifactIntegrityError("artifact digest mismatch")
         return data
+
+    def read_digest(self, digest):
+        """Read a content-addressed JSON/result artifact when its size is unknown."""
+        if not self._valid_digest(digest):
+            raise ValueError("invalid artifact digest")
+        directory_fd, name = self._artifact_directory(digest)
+        try:
+            data = self._read_file(directory_fd, name)
+        finally:
+            os.close(directory_fd)
+        if self._digest(data) != digest:
+            raise ArtifactIntegrityError("artifact digest mismatch")
+        return data

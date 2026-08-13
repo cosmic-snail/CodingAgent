@@ -88,17 +88,26 @@ class ExperimentOrchestrator:
     def _put_json(self, value: Any) -> str:
         return self.artifact_store.put_bytes(json.dumps(value, sort_keys=True, separators=(",", ":")).encode(), "application/json").digest
 
-    def _run_job(self, run_id: str, stage: str, input_value: Any, action: Any, retries: int, attempts: list[dict[str, Any]]) -> Any:
+    def _load(self, digest):
+        return json.loads(self.artifact_store.read_digest(digest))
+
+    def _run_job(self, run_id: str, stage: str, input_value: Any, action: Any, load: Any, retries: int, attempts: list[dict[str, Any]]) -> Any:
         for number in range(retries + 1):
             # Each sealed retry is a distinct immutable ledger job; an
             # infrastructure-incomplete attempt must never be rewritten.
-            self.ledger.add_job(run_id, stage, canonical_digest({"input": input_value, "retry": number}))
+            logical = canonical_digest({"input": input_value, "retry": number})
+            existing = self.ledger.find_job(run_id, stage, logical)
+            if existing and existing["state"] == "succeeded":
+                return load(self._load(existing["result_digest"]))
+            self.ledger.add_job(run_id, stage, logical)
             claim = self.ledger.claim("orchestrator", float(self.clock()), 60)
             if claim is None:
                 raise TransitionError("sealed job was not claimable")
             try:
                 result = action()
-            except InfrastructureError:
+            except (CapabilityError, OracleError):
+                raise
+            except (InfrastructureError, TimeoutError, OSError, RuntimeError):
                 self.ledger.mark_incomplete(claim.attempt_id)
                 attempts.append({"stage": stage, "attempts": number + 1, "excluded_infrastructure_failures": number + 1})
                 if number == retries:
@@ -121,6 +130,17 @@ class ExperimentOrchestrator:
             raise SchemaError("run_id is required")
         if run_id in self._results:
             return self._results[run_id]
+        prior = self.ledger.latest_stage_result(run_id, "publish")
+        if prior and prior["state"] == "succeeded" and prior["result_digest"]:
+            manifest = self._load(prior["result_digest"])
+            if not prior["published"]:
+                receipt = self.publisher.publish(run_id, manifest)
+                if not receipt:
+                    raise RuntimeError("publisher did not verify final publication")
+                self.ledger.publish(prior["job_id"], prior["result_digest"])
+            result = OrchestrationResult(run_id, LifecyclePhase.PUBLISH, "succeeded", manifest)
+            self._results[run_id] = result
+            return result
         self._phase = None
         self.transition(LifecyclePhase.VALIDATE)
         profile = self.profile_registry.resolve(spec.domain_profile)
@@ -140,7 +160,8 @@ class ExperimentOrchestrator:
         for seed in seeds:
             self._verify_bindings(spec, sealed)
             generated = self._run_job(run_id, "generate", {"sealed": sealed_data, "seed": seed},
-                lambda: generate_candidates(self.target_registry.resolve(bindings.generation.target_id), task, generation_plan, (seed,), store=self.artifact_store)[0], retries, attempts)
+                lambda: generate_candidates(self.target_registry.resolve(bindings.generation.target_id), task, generation_plan, (seed,), store=self.artifact_store)[0],
+                lambda data: __import__("experiment_kernel.contracts", fromlist=["Candidate"]).Candidate.from_dict(data), retries, attempts)
             if generated is None:
                 return self._incomplete(run_id, attempts, sealed_data)
             candidates.append(generated.candidate if isinstance(generated, GeneratedCandidate) else generated)
@@ -154,7 +175,8 @@ class ExperimentOrchestrator:
                 if any(stage.status is StageStatus.INFRASTRUCTURE_ERROR for stage in evidence.stages):
                     raise InfrastructureError("evaluation infrastructure error")
                 return evidence
-            evidence = self._run_job(run_id, "evaluate", {"candidate": candidate.candidate_id, "sealed": sealed_data}, evaluate, retries, attempts)
+            evidence = self._run_job(run_id, "evaluate", {"candidate": candidate.candidate_id, "sealed": sealed_data}, evaluate,
+                lambda data: __import__("experiment_kernel.contracts", fromlist=["ExecutionEvidence"]).ExecutionEvidence.from_dict(data), retries, attempts)
             if evidence is None:
                 return self._incomplete(run_id, attempts, sealed_data)
             evidences.append(evidence)
@@ -166,11 +188,18 @@ class ExperimentOrchestrator:
                 raise SchemaError("enabled training requires trainer and reward_policy")
             self._verify_bindings(spec, sealed)
             request = TrainingRequest(1, spec.training_plan, tuple(reward_policy.score(vector) for vector in signals))
-            training_result = submit_training(spec, self.target_registry, trainer, request)
+            training_result = self._run_job(run_id, "train", request.to_dict(),
+                lambda: submit_training(spec, self.target_registry, trainer, request),
+                lambda data: __import__("experiment_kernel.training", fromlist=["TrainingResult"]).TrainingResult.from_dict(data, request), retries, attempts)
+            if training_result is None:
+                return self._incomplete(run_id, attempts, sealed_data)
         self.transition(LifecyclePhase.INFER_EVALUATE)
         if training_result is not None:
             self._verify_bindings(spec, sealed)
-            checkpoint_evaluation = build_checkpoint_evaluation(training_result.checkpoint, "held_out")
+            checkpoint_evaluation = self._run_job(run_id, "infer_evaluate", {"checkpoint": training_result.checkpoint.digest, "split": "held_out"},
+                lambda: build_checkpoint_evaluation(training_result.checkpoint, "held_out"), lambda data: data, retries, attempts)
+            if checkpoint_evaluation is None:
+                return self._incomplete(run_id, attempts, sealed_data)
         self.transition(LifecyclePhase.AGGREGATE)
         artifact_digests = [self._put_json(evidence.to_dict()) for evidence in evidences]
         manifest = {"sealed": sealed_data, "phase": LifecyclePhase.PUBLISH.value, "task": task.to_dict(),
@@ -183,11 +212,18 @@ class ExperimentOrchestrator:
         self.transition(LifecyclePhase.PUBLISH)
         self._verify_bindings(spec, sealed)
         publication = self.ledger.add_job(run_id, "publish", manifest_digest)
-        claim = self.ledger.claim("orchestrator", float(self.clock()), 60)
-        if claim is None: raise TransitionError("publication was not claimable")
-        self.ledger.complete(claim.attempt_id, manifest_digest)
-        if self.ledger.publish(publication, manifest_digest):
-            self.publisher.publish(run_id, manifest)
+        existing = self.ledger.find_job(run_id, "publish", manifest_digest)
+        if existing["state"] != "succeeded":
+            claim = self.ledger.claim("orchestrator", float(self.clock()), 60)
+            if claim is None: raise TransitionError("publication was not claimable")
+            self.ledger.complete(claim.attempt_id, manifest_digest)
+        # Publisher is the atomic no-replace boundary.  Its verified truthy
+        # receipt is required before the ledger records publication.
+        if not self.ledger.is_published(publication):
+            receipt = self.publisher.publish(run_id, manifest)
+            if not receipt:
+                raise RuntimeError("publisher did not verify final publication")
+            self.ledger.publish(publication, manifest_digest)
         result = OrchestrationResult(run_id, LifecyclePhase.PUBLISH, "succeeded", manifest)
         self._results[run_id] = result
         return result
