@@ -3,7 +3,8 @@ from dataclasses import dataclass
 import hashlib
 import os
 from pathlib import Path
-import tempfile
+import secrets
+import stat
 
 
 class ArtifactError(RuntimeError):
@@ -31,86 +32,142 @@ class ArtifactRef:
 
 class ArtifactStore:
     """Store bytes under ``sha256/aa/bb...`` without exposing local paths."""
+    _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    _FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW
+
     def __init__(self, root):
-        root = Path(root)
-        if ".." in root.parts or root.is_symlink():
+        supplied = Path(root)
+        if ".." in supplied.parts or supplied.is_symlink():
             raise UnsafeArtifactPathError("unsafe artifact root")
-        self._root = root
+        self._root = Path(os.path.abspath(os.fspath(supplied)))
 
     @staticmethod
     def _digest(data):
         return "sha256:" + hashlib.sha256(data).hexdigest()
 
-    def _directory(self, digest):
-        if not isinstance(digest, str) or len(digest) != 71 or not digest.startswith("sha256:"):
+    @staticmethod
+    def _valid_digest(digest):
+        return (isinstance(digest, str) and len(digest) == 71 and
+                digest.startswith("sha256:") and
+                all(ch in "0123456789abcdef" for ch in digest[7:]))
+
+    def _open_directory(self, parent_fd, name, create=False):
+        try:
+            return os.open(name, self._DIR_FLAGS, dir_fd=parent_fd)
+        except FileNotFoundError:
+            if not create:
+                raise
+            try:
+                os.mkdir(name, mode=0o700, dir_fd=parent_fd)
+            except FileExistsError:
+                pass
+            try:
+                return os.open(name, self._DIR_FLAGS, dir_fd=parent_fd)
+            except OSError as error:
+                raise UnsafeArtifactPathError("unsafe artifact component") from error
+        except OSError as error:
+            raise UnsafeArtifactPathError("unsafe artifact component") from error
+
+    def _root_fd(self):
+        fd = os.open(os.sep, self._DIR_FLAGS)
+        try:
+            for part in self._root.parts:
+                if part != os.sep:
+                    next_fd = self._open_directory(fd, part, create=True)
+                    os.close(fd)
+                    fd = next_fd
+            return fd
+        except Exception:
+            os.close(fd)
+            raise
+
+    def _artifact_directory(self, digest):
+        if not self._valid_digest(digest):
             raise ValueError("invalid artifact digest")
-        hex_digest = digest[7:]
-        if any(ch not in "0123456789abcdef" for ch in hex_digest):
-            raise ValueError("invalid artifact digest")
-        if self._root.is_symlink():
-            raise UnsafeArtifactPathError("artifact root is a symlink")
-        self._root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if self._root.is_symlink() or not self._root.is_dir():
-            raise UnsafeArtifactPathError("unsafe artifact root")
-        algorithm = self._root / "sha256"
-        algorithm.mkdir(mode=0o700, exist_ok=True)
-        if algorithm.is_symlink() or not algorithm.is_dir():
-            raise UnsafeArtifactPathError("unsafe artifact component")
-        directory = algorithm / hex_digest[:2]
-        directory.mkdir(mode=0o700, exist_ok=True)
-        if directory.is_symlink() or not directory.is_dir():
-            raise UnsafeArtifactPathError("unsafe artifact component")
-        return directory, directory / hex_digest[2:]
+        root_fd = self._root_fd()
+        try:
+            algorithm_fd = self._open_directory(root_fd, "sha256", create=True)
+            shard_fd = self._open_directory(algorithm_fd, digest[7:9], create=True)
+        except Exception:
+            os.close(root_fd)
+            try:
+                os.close(algorithm_fd)
+            except UnboundLocalError:
+                pass
+            raise
+        os.close(root_fd)
+        os.close(algorithm_fd)
+        return shard_fd, digest[9:]
+
+    @staticmethod
+    def _read_fd(fd):
+        chunks = []
+        while True:
+            chunk = os.read(fd, 1024 * 1024)
+            if not chunk:
+                return b"".join(chunks)
+            chunks.append(chunk)
+
+    def _read_file(self, directory_fd, name):
+        try:
+            fd = os.open(name, self._FILE_FLAGS, dir_fd=directory_fd)
+        except FileNotFoundError:
+            raise
+        except OSError as error:
+            raise UnsafeArtifactPathError("unsafe artifact target") from error
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise UnsafeArtifactPathError("artifact target is not a regular file")
+            return self._read_fd(fd)
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _write_all(fd, data):
+        offset = 0
+        while offset < len(data):
+            offset += os.write(fd, data[offset:])
 
     def put_bytes(self, data, media_type):
         if not isinstance(data, bytes) or not isinstance(media_type, str) or not media_type:
             raise ValueError("data must be bytes and media_type must be non-empty")
         digest = self._digest(data)
-        directory, target = self._directory(digest)
-        if target.is_symlink():
-            raise UnsafeArtifactPathError("artifact target is a symlink")
-        fd, temporary = tempfile.mkstemp(prefix=".artifact-", dir=str(directory))
+        directory_fd, name = self._artifact_directory(digest)
+        temporary = ".artifact-" + secrets.token_hex(16)
         try:
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(data)
-                handle.flush()
-                os.fsync(handle.fileno())
+            temp_fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory_fd)
             try:
-                os.link(temporary, target)
+                self._write_all(temp_fd, data)
+                os.fsync(temp_fd)
+            finally:
+                os.close(temp_fd)
+            try:
+                os.link(temporary, name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd, follow_symlinks=False)
+                os.fsync(directory_fd)
             except FileExistsError:
-                if target.is_symlink():
-                    raise UnsafeArtifactPathError("artifact target is a symlink")
-                try:
-                    existing = target.read_bytes()
-                except OSError as error:
-                    raise UnsafeArtifactPathError("artifact target is unsafe") from error
-                if existing != data:
+                if self._read_file(directory_fd, name) != data:
                     raise ArtifactCollisionError("existing artifact differs for digest")
-            else:
-                directory_fd = os.open(str(directory), os.O_RDONLY)
-                try:
-                    os.fsync(directory_fd)
-                finally:
-                    os.close(directory_fd)
-            if self._digest(target.read_bytes()) != digest:
+            if self._digest(self._read_file(directory_fd, name)) != digest:
                 raise ArtifactIntegrityError("artifact failed digest verification")
         finally:
             try:
-                os.unlink(temporary)
+                os.unlink(temporary, dir_fd=directory_fd)
             except FileNotFoundError:
                 pass
+            os.close(directory_fd)
         return ArtifactRef(digest=digest, media_type=media_type, size=len(data))
 
     def read_bytes(self, ref):
         if not isinstance(ref, ArtifactRef):
             raise TypeError("ref must be an ArtifactRef")
-        _, target = self._directory(ref.digest)
-        if target.is_symlink():
-            raise UnsafeArtifactPathError("artifact target is a symlink")
+        directory_fd, name = self._artifact_directory(ref.digest)
         try:
-            data = target.read_bytes()
-        except FileNotFoundError:
-            raise ArtifactIntegrityError("artifact is missing") from None
+            try:
+                data = self._read_file(directory_fd, name)
+            except FileNotFoundError:
+                raise ArtifactIntegrityError("artifact is missing") from None
+        finally:
+            os.close(directory_fd)
         if len(data) != ref.size or self._digest(data) != ref.digest:
             raise ArtifactIntegrityError("artifact digest mismatch")
         return data

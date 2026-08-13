@@ -1,6 +1,7 @@
 """Tests for the transactional experiment job ledger."""
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -33,8 +34,19 @@ class JobLedgerTests(unittest.TestCase):
             path = Path(directory) / "ledger.sqlite"
             first, second = JobLedger(path), JobLedger(path)
             first.add_job("run-1", "stage", DIGEST_A)
-            self.assertIsNotNone(first.claim("one", now=10, lease_seconds=20))
-            self.assertIsNone(second.claim("two", now=10, lease_seconds=20))
+            barrier, results, errors = threading.Barrier(2), [], []
+            def claim(ledger, worker):
+                try:
+                    barrier.wait()
+                    results.append(ledger.claim(worker, now=10, lease_seconds=20))
+                except Exception as error:
+                    errors.append(error)
+            threads = [threading.Thread(target=claim, args=(first, "one")), threading.Thread(target=claim, args=(second, "two"))]
+            for thread in threads: thread.start()
+            for thread in threads: thread.join()
+            self.assertEqual(errors, [])
+            self.assertEqual(sum(result is not None for result in results), 1)
+            self.assertEqual(sum(result is None for result in results), 1)
 
     def test_expired_lease_creates_next_attempt_for_same_job(self):
         with tempfile.TemporaryDirectory() as directory:
