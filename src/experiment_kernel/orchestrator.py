@@ -159,6 +159,11 @@ class ExperimentOrchestrator:
         if spec.training_plan is not None:
             if held_out_task is None or held_out_oracle_bundle is None:
                 raise SchemaError("training requires explicit held-out task and oracle bundle")
+            if spec.splits.held_out is None:
+                raise SchemaError("training requires a held-out split binding")
+            payload = dict(held_out_task.specification)
+            if payload.get("task_release") != spec.task_release or payload.get("split") != spec.splits.held_out:
+                raise SchemaError("held-out task provenance does not match experiment spec")
             if canonical_digest(held_out_task.to_dict()) == canonical_digest(task.to_dict()) or canonical_digest(held_out_oracle_bundle) == canonical_digest(oracle_bundle):
                 raise SchemaError("held-out task and oracle bundle must be distinct")
         sealed_data = {"spec": canonical_digest(spec.to_dict()), "task": canonical_digest(task.to_dict()), "seeds": list(seeds),
@@ -236,7 +241,7 @@ class ExperimentOrchestrator:
                 generated = self._run_job(run_id, "heldout_generate", {"sealed": sealed_data,
                     "held_out_task": canonical_digest(held_out_task.to_dict()), "generation_plan": canonical_digest(held_plan),
                     "checkpoint": training_result.checkpoint.digest, "seed": seed},
-                    lambda seed=seed: generate_candidates(self.target_registry.resolve(bindings.generation.target_id), held_out_task, held_plan, (seed,), store=self.artifact_store, checkpoint_digest=training_result.checkpoint.digest, task_release=spec.task_release, split=spec.splits.held_out)[0],
+                    lambda seed=seed: generate_candidates(self.target_registry.resolve(bindings.generation.target_id), held_out_task, held_plan, (seed,), store=self.artifact_store, checkpoint_digest=training_result.checkpoint.digest, task_release=spec.task_release, split=spec.splits.held_out, require_held_out=True)[0],
                     lambda data: __import__("experiment_kernel.contracts", fromlist=["Candidate"]).Candidate.from_dict(data), retries, attempts)
                 if generated is None: return self._incomplete(run_id, attempts, sealed_data)
                 held = generated.candidate if isinstance(generated, GeneratedCandidate) else generated

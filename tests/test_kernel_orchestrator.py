@@ -143,7 +143,7 @@ class OrchestratorTests(unittest.TestCase):
         directory, generated, evaluated, orchestrator, publisher = setup("train/v1")
         self.addCleanup(directory.cleanup)
         policy = FunctionalGatePolicy(1, "fake/v1", "fake/functional", {"fake/score": 1})
-        held = TaskSpec(1, "held", {"description": "held", "signature": "int f(void);"})
+        held = TaskSpec(1, "held", {"description": "held", "signature": "int f(void);", "task_release": "tasks/v1", "split": "held_out"})
         result = orchestrator.run(make_spec("train/v1"), {"id": "task", "description": "x", "signature": "int f(void);"}, {"model": "fake", "system_prompt": "C", "sampling": {}}, (1,), {"limits": {}}, held_out_task=held, held_out_oracle_bundle={"limits": {"held": D("e")}}, trainer=FakeTrainerAdapter(), reward_policy=policy)
         self.assertIsNotNone(result.manifest["training"])
         self.assertEqual(result.manifest["checkpoint_evaluation"]["split"], "held_out")

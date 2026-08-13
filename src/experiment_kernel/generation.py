@@ -60,7 +60,7 @@ def _task_prompt_data(task: TaskSpec) -> Mapping[str, Any]:
     return legacy if isinstance(legacy, Mapping) else spec
 
 
-def build_generation_request(task: TaskSpec, plan: Mapping[str, Any], seed: Any, *, checkpoint_digest: str | None = None, task_release: str | None = None, split: str | None = None) -> dict[str, Any]:
+def build_generation_request(task: TaskSpec, plan: Mapping[str, Any], seed: Any, *, checkpoint_digest: str | None = None, task_release: str | None = None, split: str | None = None, require_held_out: bool = False) -> dict[str, Any]:
     """Return the entire portable provider request, with exactly five fields."""
     if not isinstance(task, TaskSpec):
         raise SchemaError("task must be a TaskSpec")
@@ -78,6 +78,9 @@ def build_generation_request(task: TaskSpec, plan: Mapping[str, Any], seed: Any,
     messages = build_messages(system_prompt, _task_prompt_data(task))
     if checkpoint_digest is not None: _digest(checkpoint_digest, "checkpoint_digest")
     if (task_release is None) != (split is None): raise SchemaError("task_release and split must be paired")
+    if task_release is not None and (not isinstance(task_release, str) or not task_release or not isinstance(split, str) or not split or split in {"train", "development"}):
+        raise SchemaError("task_release and split must be safe held-out provenance")
+    if require_held_out and (split is None or split in {"train", "development"}): raise SchemaError("checkpoint generation requires held-out split")
     return {"task": task.to_dict(), "messages": messages, "model": model, "sampling": sampling, "seed": seed, "checkpoint_digest": checkpoint_digest, "task_release": task_release, "split": split}
 
 
@@ -105,12 +108,12 @@ def _raw_bytes(raw_response: Any) -> bytes:
         raise SchemaError("generation response must be JSON serializable") from exc
 
 
-def generate_candidates(target: Any, task: TaskSpec, plan: Mapping[str, Any], seeds: Sequence[Any], *, store: Any = None, checkpoint_digest: str | None = None, task_release: str | None = None, split: str | None = None) -> tuple[Candidate | GeneratedCandidate, ...]:
+def generate_candidates(target: Any, task: TaskSpec, plan: Mapping[str, Any], seeds: Sequence[Any], *, store: Any = None, checkpoint_digest: str | None = None, task_release: str | None = None, split: str | None = None, require_held_out: bool = False) -> tuple[Candidate | GeneratedCandidate, ...]:
     """Issue exactly one n=1 request for every fixed seed and create candidates."""
     if not isinstance(seeds, (tuple, list)):
         raise SchemaError("seeds must be a sequence")
     # Validate the whole batch before contacting a provider.
-    requests = tuple(build_generation_request(task, plan, seed, checkpoint_digest=checkpoint_digest, task_release=task_release, split=split) for seed in seeds)
+    requests = tuple(build_generation_request(task, plan, seed, checkpoint_digest=checkpoint_digest, task_release=task_release, split=split, require_held_out=require_held_out) for seed in seeds)
     candidates = []
     for seed, request in zip(seeds, requests):
         raw_response = target.generate(request)
