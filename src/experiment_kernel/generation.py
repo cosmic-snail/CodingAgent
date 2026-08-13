@@ -3,10 +3,26 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
+from .artifacts import ArtifactRef
 from .canonical import canonical_digest
-from .contracts import Candidate, SchemaError, TaskSpec, _plain_json
+from .contracts import Candidate, SchemaError, TaskSpec, _frozen_json, _plain_json, _reject_nonportable_data, _sampling, _text
+
+
+@dataclass(frozen=True)
+class GeneratedCandidate:
+    """A candidate paired with the content-addressed raw provider response."""
+    candidate: Candidate
+    raw_response: ArtifactRef
+
+
+class GenerationExtractionError(SchemaError):
+    """Response extraction failed after its raw bytes were safely retained."""
+    def __init__(self, message: str, raw_response: ArtifactRef):
+        super().__init__(message)
+        self.raw_response = raw_response
 
 
 def build_messages(system_prompt: str, task: Mapping[str, Any]) -> list[dict[str, str]]:
@@ -29,6 +45,14 @@ def _plan_value(plan: Mapping[str, Any], field: str) -> Any:
     return plan[field]
 
 
+def _portable_plan_text(value: Any, field: str) -> str:
+    value = _text(value, field)
+    _reject_nonportable_data(value, field)
+    if value.startswith(("/", "\\")) or "\\" in value or "://" in value:
+        raise SchemaError(f"{field} must not be a deployment path or endpoint")
+    return value
+
+
 def _task_prompt_data(task: TaskSpec) -> Mapping[str, Any]:
     spec = _plain_json(task.specification)
     payload = spec.get("domain_payload") if isinstance(spec, dict) else None
@@ -40,10 +64,18 @@ def build_generation_request(task: TaskSpec, plan: Mapping[str, Any], seed: Any)
     """Return the entire portable provider request, with exactly five fields."""
     if not isinstance(task, TaskSpec):
         raise SchemaError("task must be a TaskSpec")
-    model = _plan_value(plan, "model")
-    sampling = dict(_plan_value(plan, "sampling"))
+    _reject_nonportable_data(task.to_dict(), "task")
+    model = _portable_plan_text(_plan_value(plan, "model"), "model")
+    sampling = dict(_sampling(_plan_value(plan, "sampling")))
+    if "n" in sampling and sampling["n"] != 1:
+        raise SchemaError("generation sampling n must be exactly 1")
     sampling["n"] = 1
-    messages = build_messages(_plan_value(plan, "system_prompt"), _task_prompt_data(task))
+    system_prompt = _portable_plan_text(_plan_value(plan, "system_prompt"), "system_prompt")
+    if "task_revision" in plan:
+        _portable_plan_text(plan["task_revision"], "task_revision")
+    _frozen_json(seed, "seed")
+    _reject_nonportable_data(seed, "seed")
+    messages = build_messages(system_prompt, _task_prompt_data(task))
     return {"task": task.to_dict(), "messages": messages, "model": model, "sampling": sampling, "seed": seed}
 
 
@@ -71,20 +103,28 @@ def _raw_bytes(raw_response: Any) -> bytes:
         raise SchemaError("generation response must be JSON serializable") from exc
 
 
-def generate_candidates(target: Any, task: TaskSpec, plan: Mapping[str, Any], seeds: Sequence[Any]) -> tuple[Candidate, ...]:
+def generate_candidates(target: Any, task: TaskSpec, plan: Mapping[str, Any], seeds: Sequence[Any], *, store: Any = None) -> tuple[Candidate | GeneratedCandidate, ...]:
     """Issue exactly one n=1 request for every fixed seed and create candidates."""
     if not isinstance(seeds, (tuple, list)):
         raise SchemaError("seeds must be a sequence")
+    # Validate the whole batch before contacting a provider.
+    requests = tuple(build_generation_request(task, plan, seed) for seed in seeds)
     candidates = []
-    for seed in seeds:
-        request = build_generation_request(task, plan, seed)
+    for seed, request in zip(seeds, requests):
         raw_response = target.generate(request)
         # Raw bytes are made before extraction and are the bytes used by Candidate.create.
         raw = _raw_bytes(raw_response)
-        from extract_code import extract_c_code
-        source = extract_c_code(extract_response_text(raw_response)).encode("utf-8")
-        candidates.append(Candidate.create(
+        raw_ref = store.put_bytes(raw, "application/json") if store is not None else None
+        try:
+            from extract_code import extract_c_code
+            source = extract_c_code(extract_response_text(raw_response)).encode("utf-8")
+        except SchemaError as exc:
+            if raw_ref is not None:
+                raise GenerationExtractionError(str(exc), raw_ref) from exc
+            raise
+        candidate = Candidate.create(
             task.task_id, str(plan.get("task_revision", "v1")), request["model"],
             canonical_digest(request["messages"]), request["sampling"], seed, raw, {"code.c": source},
-        ))
+        )
+        candidates.append(GeneratedCandidate(candidate, raw_ref) if raw_ref is not None else candidate)
     return tuple(candidates)
