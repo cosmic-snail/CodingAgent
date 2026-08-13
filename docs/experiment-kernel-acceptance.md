@@ -12,7 +12,7 @@ evaluator, or contacting a trainer.
 - Baseline `generated/*/code.c` manifest: 12 files, asserted before and after
   every acceptance-test method. The committed
   [`general_c_baseline_v0_1.json`](../tests/fixtures/general_c_baseline_v0_1.json)
-  fixture also pins the canonical evidence checkout, source commit, and exact
+  fixture pins the canonical evidence checkout and exact
   SHA-256 values for `results/summary.json` and `results/results.csv`.
 
 | Task | SHA-256 of `code.c` |
