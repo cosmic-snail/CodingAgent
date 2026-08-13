@@ -224,7 +224,9 @@ class ExperimentOrchestrator:
             held_plan["task_revision"] = "held_out"
             for seed in seeds:
                 self._verify_bindings(spec, sealed)
-                generated = self._run_job(run_id, "heldout_generate", {"checkpoint": training_result.checkpoint.digest, "seed": seed},
+                generated = self._run_job(run_id, "heldout_generate", {"sealed": sealed_data,
+                    "held_out_task": canonical_digest(task.to_dict()), "generation_plan": canonical_digest(held_plan),
+                    "checkpoint": training_result.checkpoint.digest, "seed": seed},
                     lambda seed=seed: generate_candidates(self.target_registry.resolve(bindings.generation.target_id), task, held_plan, (seed,), store=self.artifact_store, checkpoint_digest=training_result.checkpoint.digest)[0],
                     lambda data: __import__("experiment_kernel.contracts", fromlist=["Candidate"]).Candidate.from_dict(data), retries, attempts)
                 if generated is None: return self._incomplete(run_id, attempts, sealed_data)

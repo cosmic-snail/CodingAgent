@@ -18,6 +18,7 @@ from experiment_kernel.targets import (
     HealthReport, TargetRegistry,
 )
 from experiment_kernel.training import FakeTrainerAdapter, FunctionalGatePolicy
+from experiment_kernel.canonical import canonical_digest
 
 
 D = lambda char: "sha256:" + char * 64
@@ -149,6 +150,13 @@ class OrchestratorTests(unittest.TestCase):
         self.assertEqual(len(result.manifest["held_out"]["evidence"]), 1)
         self.assertIsNone(generated.requests[0]["checkpoint_digest"])
         self.assertEqual(generated.requests[1]["checkpoint_digest"], result.manifest["training"]["checkpoint"]["digest"])
+        held_plan = {"model": "fake", "system_prompt": "C", "sampling": {}, "task_revision": "held_out"}
+        sealed = result.manifest["sealed"]
+        held_input = {"sealed": sealed, "held_out_task": canonical_digest(result.manifest["task"]),
+                      "generation_plan": canonical_digest(held_plan), "checkpoint": result.manifest["training"]["checkpoint"]["digest"], "seed": 1}
+        self.assertIsNotNone(orchestrator.ledger.find_job("run", "heldout_generate", canonical_digest({"input": held_input, "retry": 0})))
+        changed = {**held_input, "generation_plan": canonical_digest({**held_plan, "system_prompt": "changed"})}
+        self.assertIsNone(orchestrator.ledger.find_job("run", "heldout_generate", canonical_digest({"input": changed, "retry": 0})))
 
     def test_fresh_resume_requeues_incomplete_exact_job(self):
         directory, generated, evaluated, first, publisher = setup()
