@@ -99,9 +99,11 @@ class ExperimentOrchestrator:
             existing = self.ledger.find_job(run_id, stage, logical)
             if existing and existing["state"] == "succeeded":
                 return load(self._load(existing["result_digest"]))
-            self.ledger.add_job(run_id, stage, logical)
-            claim = self.ledger.claim("orchestrator", float(self.clock()), 60)
-            if claim is None:
+            job_id = self.ledger.add_job(run_id, stage, logical)
+            if existing and existing["state"] == "incomplete":
+                self.ledger.requeue(job_id)
+            claim = self.ledger.claim_job(job_id, "orchestrator", float(self.clock()), 60)
+            if claim is None or claim.job_id != job_id:
                 raise TransitionError("sealed job was not claimable")
             try:
                 result = action()
@@ -182,6 +184,7 @@ class ExperimentOrchestrator:
             evidences.append(evidence)
             signals.append(SignalVector(1, profile.derive_domain_signals(evidence)))
         training_result, checkpoint_evaluation = None, None
+        held_out_candidates, held_out_evidence = [], []
         self.transition(LifecyclePhase.TRAIN)
         if spec.training_plan is not None:
             if trainer is None or reward_policy is None:
@@ -200,6 +203,26 @@ class ExperimentOrchestrator:
                 lambda: build_checkpoint_evaluation(training_result.checkpoint, "held_out"), lambda data: data, retries, attempts)
             if checkpoint_evaluation is None:
                 return self._incomplete(run_id, attempts, sealed_data)
+            held_plan = dict(generation_plan)
+            held_plan["task_revision"] = "held_out"
+            for seed in seeds:
+                self._verify_bindings(spec, sealed)
+                generated = self._run_job(run_id, "heldout_generate", {"checkpoint": training_result.checkpoint.digest, "seed": seed},
+                    lambda seed=seed: generate_candidates(self.target_registry.resolve(bindings.generation.target_id), task, held_plan, (seed,), store=self.artifact_store)[0],
+                    lambda data: __import__("experiment_kernel.contracts", fromlist=["Candidate"]).Candidate.from_dict(data), retries, attempts)
+                if generated is None: return self._incomplete(run_id, attempts, sealed_data)
+                held = generated.candidate if isinstance(generated, GeneratedCandidate) else generated
+                held_out_candidates.append(held)
+                def held_evaluate(held=held):
+                    self._verify_bindings(spec, sealed)
+                    result = evaluate_candidate(self.target_registry.resolve(bindings.evaluation.target_id), held, oracle_bundle)
+                    if any(s.status is StageStatus.INFRASTRUCTURE_ERROR for s in result.stages): raise InfrastructureError("held-out infrastructure error")
+                    if any(s.status is StageStatus.ORACLE_ERROR for s in result.stages): raise OracleError("held-out oracle error")
+                    return result
+                evidence = self._run_job(run_id, "heldout_evaluate", {"checkpoint": training_result.checkpoint.digest, "candidate": held.candidate_id}, held_evaluate,
+                    lambda data: __import__("experiment_kernel.contracts", fromlist=["ExecutionEvidence"]).ExecutionEvidence.from_dict(data), retries, attempts)
+                if evidence is None: return self._incomplete(run_id, attempts, sealed_data)
+                held_out_evidence.append(evidence)
         self.transition(LifecyclePhase.AGGREGATE)
         artifact_digests = [self._put_json(evidence.to_dict()) for evidence in evidences]
         manifest = {"sealed": sealed_data, "phase": LifecyclePhase.PUBLISH.value, "task": task.to_dict(),
@@ -207,7 +230,8 @@ class ExperimentOrchestrator:
                     "signals": [item.to_dict() for item in signals], "signal_derivation_versions": [profile.profile_id],
                     "attempts": attempts, "artifact_digests": artifact_digests,
                     "training": None if training_result is None else training_result.to_dict(),
-                    "checkpoint_evaluation": checkpoint_evaluation}
+                    "checkpoint_evaluation": checkpoint_evaluation,
+                    "held_out": {"candidates": [c.to_dict() for c in held_out_candidates], "evidence": [e.to_dict() for e in held_out_evidence]}}
         manifest_digest = self._put_json(manifest)
         self.transition(LifecyclePhase.PUBLISH)
         self._verify_bindings(spec, sealed)

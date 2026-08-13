@@ -113,6 +113,35 @@ class JobLedger:
         finally:
             connection.close()
 
+    def claim_job(self, job_id, worker_id, now, lease_seconds):
+        """Claim exactly one pending job; never steal unrelated run work."""
+        if not isinstance(job_id, int) or job_id < 1: raise ValueError("invalid job_id")
+        worker_id = self._id(worker_id, "worker_id")
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute("SELECT run_id, stage, logical_input_digest FROM jobs WHERE job_id=? AND state='pending'", (job_id,)).fetchone()
+            if row is None: connection.commit(); return None
+            number = connection.execute("SELECT COALESCE(MAX(attempt_number),0)+1 FROM attempts WHERE job_id=?", (job_id,)).fetchone()[0]
+            attempt_id = connection.execute("INSERT INTO attempts(job_id,attempt_number,worker_id,state,claimed_at,lease_expires_at) VALUES (?,?,?,'running',?,?)", (job_id, number, worker_id, now, now + lease_seconds)).lastrowid
+            connection.execute("UPDATE jobs SET state='running',current_attempt_id=? WHERE job_id=?", (attempt_id, job_id))
+            connection.commit()
+            return JobClaim(job_id, attempt_id, number, row[0], row[1], row[2], now + lease_seconds)
+        except Exception:
+            connection.rollback(); raise
+        finally:
+            connection.close()
+
+    def requeue(self, job_id):
+        """Make an infrastructure-incomplete job eligible for another sealed attempt."""
+        if not isinstance(job_id, int) or job_id < 1: raise ValueError("invalid job_id")
+        connection = self._connect()
+        try:
+            connection.execute("UPDATE jobs SET state='pending',current_attempt_id=NULL WHERE job_id=? AND state='incomplete'", (job_id,))
+            return connection.total_changes == 1
+        finally:
+            connection.close()
+
     def _finish(self, attempt_id, state, result_digest=None):
         if not isinstance(attempt_id, int) or attempt_id < 1:
             raise ValueError("invalid attempt_id")

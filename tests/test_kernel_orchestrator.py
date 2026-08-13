@@ -137,6 +137,19 @@ class OrchestratorTests(unittest.TestCase):
         result = orchestrator.run(make_spec("train/v1"), {"id": "task", "description": "x", "signature": "int f(void);"}, {"model": "fake", "system_prompt": "C", "sampling": {}}, (1,), {"limits": {}}, trainer=FakeTrainerAdapter(), reward_policy=policy)
         self.assertIsNotNone(result.manifest["training"])
         self.assertEqual(result.manifest["checkpoint_evaluation"]["split"], "held_out")
+        self.assertEqual(generated.calls.count("generate"), 2)
+        self.assertEqual(evaluated.calls.count("evaluate"), 2)
+        self.assertEqual(len(result.manifest["held_out"]["evidence"]), 1)
+
+    def test_fresh_resume_requeues_incomplete_exact_job(self):
+        directory, generated, evaluated, first, publisher = setup()
+        self.addCleanup(directory.cleanup)
+        evaluated.response = TimeoutError("down")
+        args = (make_spec(), {"id": "resume", "description": "x", "signature": "int f(void);"}, {"model": "fake", "system_prompt": "C", "sampling": {}}, (1,), {"limits": {}})
+        self.assertEqual(first.run(*args, run_id="resume", retries=0).status, "incomplete")
+        evaluated.response = None
+        fresh = ExperimentOrchestrator(first.profile_registry, first.target_registry, None, first.artifact_store, first.ledger, first.clock, publisher)
+        self.assertEqual(fresh.run(*args, run_id="resume", retries=0).status, "succeeded")
 
     def test_fresh_orchestrator_rehydrates_published_run_without_duplicate_jobs(self):
         directory, generated, evaluated, first, publisher = setup()
