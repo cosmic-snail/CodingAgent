@@ -8,7 +8,7 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
 
 from experiment_kernel.artifacts import ArtifactStore
-from experiment_kernel.contracts import CapabilityError, OracleError, StageStatus
+from experiment_kernel.contracts import CapabilityError, OracleError, SchemaError, StageStatus
 from experiment_kernel.ledger import JobLedger
 from experiment_kernel.orchestrator import ExperimentOrchestrator, LifecyclePhase, PublisherReceipt, TransitionError
 from experiment_kernel.profiles import ProfileRegistry
@@ -169,6 +169,16 @@ class OrchestratorTests(unittest.TestCase):
         evaluated.response = None
         fresh = ExperimentOrchestrator(first.profile_registry, first.target_registry, None, first.artifact_store, first.ledger, first.clock, publisher)
         self.assertEqual(fresh.run(*args, run_id="resume", retries=0).status, "succeeded")
+
+    def test_invalid_heldout_rejects_before_preflight(self):
+        directory, generated, evaluated, orchestrator, publisher = setup("train/v1")
+        self.addCleanup(directory.cleanup)
+        class Registry:
+            def preflight(self, spec): raise AssertionError("must not preflight")
+        orchestrator.target_registry = Registry()
+        policy = FunctionalGatePolicy(1, "fake/v1", "fake/functional", {"fake/score": 1})
+        with self.assertRaises(SchemaError):
+            orchestrator.run(make_spec("train/v1"), {"id": "task", "description": "x", "signature": "int f(void);"}, {"model": "fake", "system_prompt": "C", "sampling": {}}, (1,), {"limits": {}}, trainer=FakeTrainerAdapter(), reward_policy=policy)
 
     def test_fresh_orchestrator_rehydrates_published_run_without_duplicate_jobs(self):
         directory, generated, evaluated, first, publisher = setup()

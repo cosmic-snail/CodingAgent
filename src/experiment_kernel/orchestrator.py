@@ -152,10 +152,7 @@ class ExperimentOrchestrator:
         task = profile.validate_task(raw_task)
         if not seeds:
             raise SchemaError("at least one generation seed is required")
-        self.transition(LifecyclePhase.PREPARE)
-        bindings = self.target_registry.preflight(spec)
-        sealed = {role: canonical_digest(_binding_identity(binding)) for role, binding in
-                  (("generation", bindings.generation), ("evaluation", bindings.evaluation), ("training", bindings.training)) if binding is not None}
+        # Validate all held-out inputs before any runtime preflight/target read.
         if spec.training_plan is not None:
             if held_out_task is None or held_out_oracle_bundle is None:
                 raise SchemaError("training requires explicit held-out task and oracle bundle")
@@ -166,6 +163,10 @@ class ExperimentOrchestrator:
                 raise SchemaError("held-out task provenance does not match experiment spec")
             if canonical_digest(held_out_task.to_dict()) == canonical_digest(task.to_dict()) or canonical_digest(held_out_oracle_bundle) == canonical_digest(oracle_bundle):
                 raise SchemaError("held-out task and oracle bundle must be distinct")
+        self.transition(LifecyclePhase.PREPARE)
+        bindings = self.target_registry.preflight(spec)
+        sealed = {role: canonical_digest(_binding_identity(binding)) for role, binding in
+                  (("generation", bindings.generation), ("evaluation", bindings.evaluation), ("training", bindings.training)) if binding is not None}
         sealed_data = {"spec": canonical_digest(spec.to_dict()), "task": canonical_digest(task.to_dict()), "seeds": list(seeds),
                        "plan": canonical_digest(generation_plan), "oracles": canonical_digest(oracle_bundle), "targets": sealed,
                        "retries": retries, "held_out_task": None if held_out_task is None else canonical_digest(held_out_task.to_dict()),
