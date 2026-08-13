@@ -8,10 +8,10 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any, Mapping as TypingMapping, Optional, Protocol, Tuple, runtime_checkable
+from typing import Any, Optional, Protocol, Tuple, runtime_checkable
 
 from .canonical import canonical_digest
-from .contracts import SchemaError, SignalVector, _digest, _frozen_json, _plain_json, _profile_id, _version
+from .contracts import CheckpointArtifact, SchemaError, SignalVector, _digest, _frozen_json, _identifier, _plain_json, _profile_id, _strict, _version
 
 
 def _number(value: Any, field: str) -> float:
@@ -121,27 +121,85 @@ class TrainingRequest:
         return result
 
 
+@dataclass(frozen=True)
+class TrainingResult:
+    """Strict, portable result returned by every trainer adapter."""
+    schema_version: int
+    adapter_id: str
+    adapter_version: str
+    checkpoint: CheckpointArtifact
+    request_digest: str
+    metrics: Mapping[str, Any]
+    FIELDS = ("schema_version", "adapter_id", "adapter_version", "checkpoint", "request_digest", "metrics")
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "schema_version", _version(self.schema_version))
+        object.__setattr__(self, "adapter_id", _identifier(self.adapter_id, "adapter_id"))
+        object.__setattr__(self, "adapter_version", _profile_id(self.adapter_version, "adapter_version"))
+        if not isinstance(self.checkpoint, CheckpointArtifact):
+            raise SchemaError("checkpoint must be a CheckpointArtifact")
+        object.__setattr__(self, "request_digest", _digest(self.request_digest, "request_digest"))
+        if not isinstance(self.metrics, Mapping):
+            raise SchemaError("metrics must be a mapping")
+        object.__setattr__(self, "metrics", _frozen_json(self.metrics, "metrics"))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"schema_version": self.schema_version, "adapter_id": self.adapter_id,
+                "adapter_version": self.adapter_version, "checkpoint": self.checkpoint.to_dict(),
+                "request_digest": self.request_digest, "metrics": _plain_json(self.metrics)}
+
+    @classmethod
+    def from_dict(cls, data: Any, request: Optional[TrainingRequest] = None) -> "TrainingResult":
+        data = _strict(data, cls.FIELDS, "TrainingResult")
+        result = cls(data["schema_version"], data["adapter_id"], data["adapter_version"],
+                     CheckpointArtifact.from_dict(data["checkpoint"]), data["request_digest"], data["metrics"])
+        if request is not None:
+            if not isinstance(request, TrainingRequest):
+                raise SchemaError("request must be a TrainingRequest")
+            if result.request_digest != request.request_digest:
+                raise SchemaError("training result request_digest does not match request")
+        return result
+
+
 @runtime_checkable
 class TrainerAdapter(Protocol):
     """Translate a sealed training request to one runtime implementation."""
-    def train(self, request: TrainingRequest) -> Mapping[str, Any]: ...
+    adapter_id: str
+    adapter_version: str
+
+    def train(self, request: TrainingRequest) -> TrainingResult: ...
 
 
 class FakeTrainerAdapter:
     """In-memory contract-test adapter; no process, target, or framework use."""
     def __init__(self, adapter_id: str = "fake") -> None:
-        self.adapter_id = adapter_id
+        self.adapter_id = _identifier(adapter_id, "adapter_id")
+        self.adapter_version = "fake/v1"
         self.requests = []
 
-    def train(self, request: TrainingRequest) -> Mapping[str, Any]:
+    def train(self, request: TrainingRequest) -> TrainingResult:
         if not isinstance(request, TrainingRequest):
             raise SchemaError("trainer request must be a TrainingRequest")
         self.requests.append(request)
-        return {"schema_version": 1, "request_digest": request.request_digest,
-                "adapter_id": self.adapter_id, "accepted": True}
+        checkpoint = CheckpointArtifact(1, "checkpoint", "checkpoints/fake", canonical_digest({"adapter_id": self.adapter_id}))
+        return TrainingResult(1, self.adapter_id, self.adapter_version, checkpoint, request.request_digest, {"accepted": 1})
 
 
-def submit_training(spec: Any, registry: Any, adapter: TrainerAdapter, request: TrainingRequest) -> Optional[TypingMapping[str, Any]]:
+class AlternateFakeTrainerAdapter(FakeTrainerAdapter):
+    """Second independent fake implementation for result-schema compatibility tests."""
+    def __init__(self, adapter_id: str = "alternate") -> None:
+        super().__init__(adapter_id)
+        self.adapter_version = "alternate/v1"
+
+    def train(self, request: TrainingRequest) -> TrainingResult:
+        if not isinstance(request, TrainingRequest):
+            raise SchemaError("trainer request must be a TrainingRequest")
+        self.requests.append(request)
+        checkpoint = CheckpointArtifact(1, "checkpoint", "checkpoints/alternate", canonical_digest({"adapter_id": self.adapter_id}))
+        return TrainingResult(1, self.adapter_id, self.adapter_version, checkpoint, request.request_digest, {"accepted": 1})
+
+
+def submit_training(spec: Any, registry: Any, adapter: TrainerAdapter, request: TrainingRequest) -> Optional[TrainingResult]:
     """Resolve and invoke a training target only when the spec enables training."""
     if not isinstance(request, TrainingRequest):
         raise SchemaError("request must be a TrainingRequest")

@@ -6,9 +6,10 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
 
-from experiment_kernel.contracts import NamedSignal, SchemaError, SignalVector
+from experiment_kernel.contracts import CheckpointArtifact, NamedSignal, SchemaError, SignalVector
 from experiment_kernel.training import (
-    FakeTrainerAdapter, FunctionalGatePolicy, TrainingRequest,
+    AlternateFakeTrainerAdapter, FakeTrainerAdapter, FunctionalGatePolicy,
+    TrainingRequest, TrainingResult,
     build_checkpoint_evaluation, submit_training,
 )
 
@@ -60,9 +61,27 @@ class KernelTrainingTests(unittest.TestCase):
     def test_adapters_share_public_request_and_result_schema(self):
         request = TrainingRequest(1, "train-plan/v1", (FunctionalGatePolicy(1, "safe_c/v1", "safe_c/functional", {"safe_c/asan": 1.0}).score(signals()),))
         first = FakeTrainerAdapter("first")
-        second = FakeTrainerAdapter("second")
-        self.assertEqual(set(first.train(request)), set(second.train(request)))
-        self.assertEqual(set(first.train(request)), {"schema_version", "request_digest", "adapter_id", "accepted"})
+        second = AlternateFakeTrainerAdapter("second")
+        first_result = first.train(request)
+        second_result = second.train(request)
+        self.assertIsInstance(first_result, TrainingResult)
+        self.assertEqual(set(first_result.to_dict()), set(second_result.to_dict()))
+        self.assertEqual(TrainingResult.from_dict(first_result.to_dict(), request), first_result)
+        self.assertEqual(TrainingResult.from_dict(second_result.to_dict(), request), second_result)
+
+    def test_result_rejects_incompatible_schema_and_request_digest(self):
+        request = TrainingRequest(1, "train-plan/v1", ())
+        result = FakeTrainerAdapter().train(request)
+        invalid = result.to_dict()
+        invalid["unexpected"] = True
+        with self.assertRaises(SchemaError):
+            TrainingResult.from_dict(invalid, request)
+        invalid = result.to_dict()
+        invalid["request_digest"] = "sha256:" + "b" * 64
+        with self.assertRaises(SchemaError):
+            TrainingResult.from_dict(invalid, request)
+        with self.assertRaises((AttributeError, TypeError)):
+            result.metrics["mutate"] = 1
 
     def test_disabled_training_never_resolves_or_invokes_target(self):
         class Spec:
