@@ -10,7 +10,7 @@ sys.path.insert(0, str(REPO / "src"))
 from experiment_kernel.artifacts import ArtifactStore
 from experiment_kernel.contracts import CapabilityError, OracleError, StageStatus
 from experiment_kernel.ledger import JobLedger
-from experiment_kernel.orchestrator import ExperimentOrchestrator, LifecyclePhase, TransitionError
+from experiment_kernel.orchestrator import ExperimentOrchestrator, LifecyclePhase, PublisherReceipt, TransitionError
 from experiment_kernel.profiles import ProfileRegistry
 from experiment_kernel.spec import ExperimentSpec, SplitBindings, TargetBindings
 from experiment_kernel.targets import (
@@ -61,9 +61,15 @@ class Target:
 
 class Publisher:
     def __init__(self): self.published = []
-    def publish(self, run_id, manifest):
-        if any(item[0] == run_id for item in self.published): return False
-        self.published.append((run_id, manifest)); return True
+    def publish(self, run_id, manifest_digest, manifest):
+        old = self.lookup_receipt(run_id, manifest_digest)
+        if old: return old
+        self.published.append((run_id, manifest_digest, manifest)); return PublisherReceipt(run_id, manifest_digest, "final-" + run_id)
+    def lookup_receipt(self, run_id, manifest_digest):
+        for item in self.published:
+            if item[0] == run_id:
+                return PublisherReceipt(run_id, item[1], "final-" + run_id)
+        return None
 
 
 def make_spec(training=None):
@@ -169,9 +175,9 @@ class OrchestratorTests(unittest.TestCase):
     def test_publisher_failure_leaves_ledger_unpublished_for_later_retry(self):
         directory, generated, evaluated, orchestrator, publisher = setup()
         self.addCleanup(directory.cleanup)
-        def fail_once(run_id, manifest):
+        def fail_once(run_id, manifest_digest, manifest):
             publisher.publish = Publisher.publish.__get__(publisher, Publisher)
-            return False
+            return None
         publisher.publish = fail_once
         args = (make_spec(), {"id": "task", "description": "x", "signature": "int f(void);"}, {"model": "fake", "system_prompt": "C", "sampling": {}}, (1,), {"limits": {}})
         with self.assertRaises(RuntimeError): orchestrator.run(*args, run_id="publish-retry")
@@ -179,6 +185,29 @@ class OrchestratorTests(unittest.TestCase):
         fresh = ExperimentOrchestrator(orchestrator.profile_registry, orchestrator.target_registry, None, orchestrator.artifact_store, orchestrator.ledger, orchestrator.clock, publisher)
         fresh.run(*args, run_id="publish-retry")
         self.assertEqual(len(publisher.published), 1)
+
+    def test_crash_after_external_publish_reconciles_matching_receipt(self):
+        directory, generated, evaluated, orchestrator, publisher = setup()
+        self.addCleanup(directory.cleanup)
+        original = orchestrator.ledger.publish
+        called = []
+        def crash(job, digest):
+            called.append(True)
+            raise RuntimeError("crash")
+        orchestrator.ledger.publish = crash
+        args = (make_spec(), {"id": "crash", "description": "x", "signature": "int f(void);"}, {"model": "fake", "system_prompt": "C", "sampling": {}}, (1,), {"limits": {}})
+        with self.assertRaises(RuntimeError): orchestrator.run(*args, run_id="crash")
+        orchestrator.ledger.publish = original
+        fresh = ExperimentOrchestrator(orchestrator.profile_registry, orchestrator.target_registry, None, orchestrator.artifact_store, orchestrator.ledger, orchestrator.clock, publisher)
+        self.assertEqual(fresh.run(*args, run_id="crash").status, "succeeded")
+        self.assertEqual(len(publisher.published), 1)
+
+    def test_mismatching_existing_receipt_fails_closed(self):
+        directory, generated, evaluated, orchestrator, publisher = setup()
+        self.addCleanup(directory.cleanup)
+        publisher.published.append(("bad", D("f"), {}))
+        args = (make_spec(), {"id": "bad", "description": "x", "signature": "int f(void);"}, {"model": "fake", "system_prompt": "C", "sampling": {}}, (1,), {"limits": {}})
+        with self.assertRaises(CapabilityError): orchestrator.run(*args, run_id="bad")
 
 
 if __name__ == "__main__": unittest.main()

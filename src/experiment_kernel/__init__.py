@@ -12,7 +12,7 @@ from .training import (
     RewardRecord, TrainerAdapter, TrainingRequest, TrainingResult,
     build_checkpoint_evaluation, submit_training,
 )
-from .orchestrator import ExperimentOrchestrator, LifecyclePhase, OrchestrationResult, TransitionError
+from .orchestrator import ExperimentOrchestrator, LifecyclePhase, OrchestrationResult, Publisher, PublisherReceipt, TransitionError
 
 __all__ = [
     "canonical_bytes", "canonical_digest", "canonical_json", "sha256_digest", "SchemaError", "CapabilityError", "OracleError",
@@ -21,5 +21,5 @@ __all__ = [
     "GeneratedCandidate", "GenerationExtractionError", "build_generation_request", "generate_candidates", "build_evaluation_request", "evaluate_candidate",
     "RewardPolicy", "FunctionalGatePolicy", "RewardRecord", "TrainingRequest", "TrainingResult", "TrainerAdapter", "FakeTrainerAdapter", "AlternateFakeTrainerAdapter",
     "submit_training", "build_checkpoint_evaluation",
-    "ExperimentOrchestrator", "LifecyclePhase", "OrchestrationResult", "TransitionError",
+    "ExperimentOrchestrator", "LifecyclePhase", "OrchestrationResult", "Publisher", "PublisherReceipt", "TransitionError",
 ]

@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Mapping, Sequence
+from typing import Any, Mapping, Protocol, Sequence, runtime_checkable
 
 from .canonical import canonical_digest
 from .contracts import CapabilityError, InfrastructureError, OracleError, SchemaError, SignalVector, StageStatus
@@ -31,6 +31,21 @@ class LifecyclePhase(str, Enum):
 
 class TransitionError(RuntimeError):
     """The caller attempted a lifecycle transition out of order."""
+
+
+@dataclass(frozen=True)
+class PublisherReceipt:
+    """Verified immutable final-publication receipt for one idempotency key."""
+    run_id: str
+    manifest_digest: str
+    final_id: str
+
+
+@runtime_checkable
+class Publisher(Protocol):
+    """Atomic no-replace publisher keyed by ``(run_id, manifest_digest)``."""
+    def publish(self, run_id: str, manifest_digest: str, artifact: Mapping[str, Any]) -> PublisherReceipt: ...
+    def lookup_receipt(self, run_id: str, manifest_digest: str) -> PublisherReceipt | None: ...
 
 
 @dataclass(frozen=True)
@@ -137,9 +152,10 @@ class ExperimentOrchestrator:
         if prior and prior["state"] == "succeeded" and prior["result_digest"]:
             manifest = self._load(prior["result_digest"])
             if not prior["published"]:
-                receipt = self.publisher.publish(run_id, manifest)
-                if not receipt:
-                    raise RuntimeError("publisher did not verify final publication")
+                receipt = self.publisher.lookup_receipt(run_id, prior["result_digest"])
+                if receipt is None:
+                    receipt = self.publisher.publish(run_id, prior["result_digest"], manifest)
+                self._verify_receipt(receipt, run_id, prior["result_digest"])
                 self.ledger.publish(prior["job_id"], prior["result_digest"])
             result = OrchestrationResult(run_id, LifecyclePhase.PUBLISH, "succeeded", manifest)
             self._results[run_id] = result
@@ -245,13 +261,19 @@ class ExperimentOrchestrator:
         # Publisher is the atomic no-replace boundary.  Its verified truthy
         # receipt is required before the ledger records publication.
         if not self.ledger.is_published(publication):
-            receipt = self.publisher.publish(run_id, manifest)
-            if not receipt:
-                raise RuntimeError("publisher did not verify final publication")
+            receipt = self.publisher.lookup_receipt(run_id, manifest_digest)
+            if receipt is None:
+                receipt = self.publisher.publish(run_id, manifest_digest, manifest)
+            self._verify_receipt(receipt, run_id, manifest_digest)
             self.ledger.publish(publication, manifest_digest)
         result = OrchestrationResult(run_id, LifecyclePhase.PUBLISH, "succeeded", manifest)
         self._results[run_id] = result
         return result
+
+    @staticmethod
+    def _verify_receipt(receipt: Any, run_id: str, manifest_digest: str) -> None:
+        if not isinstance(receipt, PublisherReceipt) or receipt.run_id != run_id or receipt.manifest_digest != manifest_digest or not receipt.final_id:
+            raise CapabilityError("publisher receipt does not verify requested immutable final")
 
     def _incomplete(self, run_id: str, attempts: list[dict[str, Any]], sealed: Mapping[str, Any]) -> OrchestrationResult:
         manifest = {"sealed": sealed, "attempts": attempts, "artifact_digests": [], "training": None}
