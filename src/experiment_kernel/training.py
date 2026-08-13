@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any, Optional, Protocol, Tuple, runtime_checkable
+from typing import Any, ClassVar, Optional, Protocol, Tuple, runtime_checkable
 
 from .canonical import canonical_digest
 from .contracts import CheckpointArtifact, SchemaError, SignalVector, _digest, _frozen_json, _identifier, _plain_json, _profile_id, _strict, _version
@@ -29,6 +29,7 @@ class RewardRecord:
     input_signal_value: Mapping[str, Any]
     gated_in: bool
     score: float
+    FIELDS: ClassVar[Tuple[str, ...]] = ("schema_version", "policy_digest", "input_signal_identity", "input_signal_value", "gated_in", "score")
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "schema_version", _version(self.schema_version))
@@ -38,12 +39,19 @@ class RewardRecord:
             raise SchemaError("gated_in must be a boolean")
         object.__setattr__(self, "score", _number(self.score, "score"))
         object.__setattr__(self, "input_signal_value", _frozen_json(self.input_signal_value, "input_signal_value"))
+        if self.input_signal_identity != canonical_digest(_plain_json(self.input_signal_value)):
+            raise SchemaError("input_signal_identity does not match input_signal_value")
 
     def to_dict(self) -> dict[str, Any]:
         return {"schema_version": self.schema_version, "policy_digest": self.policy_digest,
                 "input_signal_identity": self.input_signal_identity,
                 "input_signal_value": _plain_json(self.input_signal_value),
                 "gated_in": self.gated_in, "score": self.score}
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "RewardRecord":
+        data = _strict(data, cls.FIELDS, "RewardRecord")
+        return cls(**data)
 
 
 @dataclass(frozen=True)
@@ -54,6 +62,7 @@ class FunctionalGatePolicy:
     functional_signal: str
     weights: Mapping[str, float]
     digest: str = field(init=False)
+    FIELDS: ClassVar[Tuple[str, ...]] = ("schema_version", "version", "functional_signal", "weights", "digest")
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "schema_version", _version(self.schema_version))
@@ -75,6 +84,14 @@ class FunctionalGatePolicy:
         if include_digest:
             result["digest"] = self.digest
         return result
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "FunctionalGatePolicy":
+        data = _strict(data, cls.FIELDS, "FunctionalGatePolicy")
+        policy = cls(data["schema_version"], data["version"], data["functional_signal"], data["weights"])
+        if data["digest"] != policy.digest:
+            raise SchemaError("reward policy digest does not match policy configuration")
+        return policy
 
     def score(self, signals: SignalVector) -> RewardRecord:
         if not isinstance(signals, SignalVector):
@@ -104,6 +121,7 @@ class TrainingRequest:
     training_plan: str
     rewards: Tuple[RewardRecord, ...]
     request_digest: str = field(init=False)
+    FIELDS: ClassVar[Tuple[str, ...]] = ("schema_version", "training_plan", "rewards", "request_digest")
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "schema_version", _version(self.schema_version))
@@ -120,6 +138,16 @@ class TrainingRequest:
             result["request_digest"] = self.request_digest
         return result
 
+    @classmethod
+    def from_dict(cls, data: Any) -> "TrainingRequest":
+        data = _strict(data, cls.FIELDS, "TrainingRequest")
+        if not isinstance(data["rewards"], list):
+            raise SchemaError("rewards must be a list")
+        request = cls(data["schema_version"], data["training_plan"], tuple(RewardRecord.from_dict(item) for item in data["rewards"]))
+        if data["request_digest"] != request.request_digest:
+            raise SchemaError("training request digest does not match request")
+        return request
+
 
 @dataclass(frozen=True)
 class TrainingResult:
@@ -130,7 +158,7 @@ class TrainingResult:
     checkpoint: CheckpointArtifact
     request_digest: str
     metrics: Mapping[str, Any]
-    FIELDS = ("schema_version", "adapter_id", "adapter_version", "checkpoint", "request_digest", "metrics")
+    FIELDS: ClassVar[Tuple[str, ...]] = ("schema_version", "adapter_id", "adapter_version", "checkpoint", "request_digest", "metrics")
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "schema_version", _version(self.schema_version))
@@ -203,11 +231,19 @@ def submit_training(spec: Any, registry: Any, adapter: TrainerAdapter, request: 
     """Resolve and invoke a training target only when the spec enables training."""
     if not isinstance(request, TrainingRequest):
         raise SchemaError("request must be a TrainingRequest")
-    if getattr(spec, "training_plan", None) is None:
+    spec_plan = getattr(spec, "training_plan", None)
+    if spec_plan is None:
         return None
+    if spec_plan != request.training_plan:
+        raise SchemaError("request training_plan does not match experiment spec")
     target_id = getattr(getattr(spec, "targets", None), "training", None)
     if not target_id:
         raise SchemaError("enabled training requires a training target")
+    try:
+        adapter_id = _identifier(adapter.adapter_id, "adapter_id")
+        adapter_version = _profile_id(adapter.adapter_version, "adapter_version")
+    except (AttributeError, TypeError) as exc:
+        raise SchemaError("trainer adapter has invalid identity") from exc
     # Resolution is intentional after the disabled guard: disabled specs must
     # not contact or even resolve a training target.
     registry.resolve(target_id)
@@ -216,6 +252,8 @@ def submit_training(spec: Any, registry: Any, adapter: TrainerAdapter, request: 
         raise SchemaError("trainer adapter must return a TrainingResult")
     if result.request_digest != request.request_digest:
         raise SchemaError("training result request_digest does not match request")
+    if result.adapter_id != adapter_id or result.adapter_version != adapter_version:
+        raise SchemaError("training result adapter identity does not match adapter")
     return result
 
 

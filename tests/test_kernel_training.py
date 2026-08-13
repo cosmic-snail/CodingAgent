@@ -117,6 +117,64 @@ class KernelTrainingTests(unittest.TestCase):
         with self.assertRaises(SchemaError):
             submit_training(Spec(), Registry(), BadAdapter(), request)
 
+    def test_submit_training_rejects_plan_mismatch_before_resolution_or_adapter(self):
+        request = TrainingRequest(1, "other-plan/v1", ())
+        class Spec:
+            training_plan = "train-plan/v1"
+            class targets:
+                training = "trainer"
+        class Registry:
+            def resolve(self, target_id):
+                raise AssertionError("mismatched plan must not resolve target")
+        adapter = FakeTrainerAdapter()
+        with self.assertRaises(SchemaError):
+            submit_training(Spec(), Registry(), adapter, request)
+        self.assertEqual(adapter.requests, [])
+
+    def test_submit_training_rejects_adapter_attribution_mismatch(self):
+        request = TrainingRequest(1, "train-plan/v1", ())
+        class Spec:
+            training_plan = "train-plan/v1"
+            class targets:
+                training = "trainer"
+        class Registry:
+            def resolve(self, target_id):
+                return object()
+        class BadAdapter:
+            adapter_id = "expected"
+            adapter_version = "expected/v1"
+            def train(self, request):
+                return FakeTrainerAdapter("actual").train(request)
+        with self.assertRaises(SchemaError):
+            submit_training(Spec(), Registry(), BadAdapter(), request)
+
+    def test_public_training_records_round_trip_and_reject_unknown_or_bad_digest(self):
+        policy = FunctionalGatePolicy(1, "safe_c/v1", "safe_c/functional", {"safe_c/asan": 1.0})
+        reward = policy.score(signals())
+        request = TrainingRequest(1, "train-plan/v1", (reward,))
+        self.assertEqual(FunctionalGatePolicy.from_dict(policy.to_dict()), policy)
+        self.assertEqual(type(reward).from_dict(reward.to_dict()), reward)
+        self.assertEqual(TrainingRequest.from_dict(request.to_dict()), request)
+        for value, parser in ((policy.to_dict(), FunctionalGatePolicy.from_dict),
+                              (reward.to_dict(), type(reward).from_dict),
+                              (request.to_dict(), TrainingRequest.from_dict)):
+            invalid = dict(value)
+            invalid["unexpected"] = True
+            with self.subTest(parser=parser), self.assertRaises(SchemaError):
+                parser(invalid)
+        invalid = request.to_dict()
+        invalid["request_digest"] = "sha256:" + "b" * 64
+        with self.assertRaises(SchemaError):
+            TrainingRequest.from_dict(invalid)
+        invalid = policy.to_dict()
+        invalid["digest"] = "sha256:" + "b" * 64
+        with self.assertRaises(SchemaError):
+            FunctionalGatePolicy.from_dict(invalid)
+        invalid = reward.to_dict()
+        invalid["input_signal_value"] = {"schema_version": 1, "signals": []}
+        with self.assertRaises(SchemaError):
+            type(reward).from_dict(invalid)
+
     def test_checkpoint_evaluation_requires_checkpoint_artifact(self):
         class FakeCheckpoint:
             digest = "sha256:" + "a" * 64
