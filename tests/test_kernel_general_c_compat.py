@@ -182,13 +182,16 @@ def parse_frozen_results(summary_bytes: bytes, csv_bytes: bytes) -> tuple[dict, 
         raise ValueError("malformed frozen result evidence")
     for row in rows:
         verdict = row["error_type"]
+        allowed = {"pass", "compile_error", "runtime_error", "timeout", "wrong_answer", "unexpected_output", "no_generation", "oracle_error", "infrastructure_error"}
+        if verdict not in allowed:
+            raise ValueError("contradictory frozen result evidence")
         if verdict == "pass" and not (row["compile"] == row["functional"] == "1"):
             raise ValueError("contradictory frozen result evidence")
-        if verdict == "compile_error" and row["compile"] != "0":
+        if verdict == "compile_error" and not (row["compile"] == row["functional"] == "0"):
             raise ValueError("contradictory frozen result evidence")
         if verdict in {"runtime_error", "timeout", "wrong_answer", "unexpected_output"} and not (row["compile"] == "1" and row["functional"] == "0"):
             raise ValueError("contradictory frozen result evidence")
-        if verdict in {"oracle_error", "infrastructure_error"} and row["functional"] == "1":
+        if verdict in {"no_generation", "oracle_error", "infrastructure_error"} and (row["compile"] == "1" or row["functional"] == "1"):
             raise ValueError("contradictory frozen result evidence")
     if (summary["total_tasks"] != len(rows) or summary["Compile@1"] != compile_total / len(rows) or
             summary["Functional@1"] != functional_total / len(rows) or summary["TestPassRate"] != cases["passed"] / cases["total"]):
@@ -326,6 +329,12 @@ class GeneralCCompatibilityTests(unittest.TestCase):
                 b'{"total_tasks":2,"test_cases":{"passed":4,"total":6},"Compile@1":1.0,"Functional@1":0.5,"TestPassRate":0.5}',
                 b"id,compile,functional,test_pass_rate,error_type\na,1,1,0.75,pass\nb,1,0,0.50,wrong_answer\n",
             )
+
+    def test_impossible_compile_error_and_unknown_verdict_are_rejected(self):
+        summary = b'{"total_tasks":1,"test_cases":{"passed":0,"total":1},"Compile@1":0.0,"Functional@1":0.0,"TestPassRate":0.0}'
+        for verdict, compile_value, functional_value in (("compile_error", "0", "1"), ("made_up", "0", "0")):
+            with self.subTest(verdict=verdict), self.assertRaisesRegex(ValueError, "contradictory"):
+                parse_frozen_results(summary, f"id,compile,functional,test_pass_rate,error_type\ntask,{compile_value},{functional_value},0.00,{verdict}\n".encode())
 
 
 if __name__ == "__main__":
